@@ -593,6 +593,21 @@ def handle_status_command(bot: TelegramBot):
     except Exception:
         ai_budget_line = ""
 
+    profit_lock_line = ""
+    lock_cfg = cfg.get("daily_profit_lock") or {}
+    if lock_cfg.get("enabled", False) or risk.get("profit_lock_floor_usc") is not None:
+        floor_v = risk.get("profit_lock_floor_usc")
+        peak_v = float(risk.get("daily_peak_pnl_usc") or 0.0)
+        if floor_v is not None:
+            profit_lock_line = f"• *Kunci Profit Harian*: 🔒 Lantai `+{float(floor_v):.2f} USC` (Puncak `+{peak_v:.2f} USC`)\n"
+        else:
+            tiers = lock_cfg.get("tiers") or []
+            tier_str = " / ".join(
+                f"+{float(t['trigger_usc']):g}→+{float(t['lock_floor_usc']):g}"
+                for t in tiers if isinstance(t, dict) and "trigger_usc" in t and "lock_floor_usc" in t
+            ) or "+60→+30 / +90→+65"
+            profit_lock_line = f"• *Kunci Profit Harian*: ⏳ `{tier_str} USC` (Puncak `+{peak_v:.2f} USC`)\n"
+
     auto_exec_line = "🟢 FULL-AUTO AKTIF" if cfg.get("auto_execution", True) else "⏸️ MONITOR ONLY (OFF)"
     text = (
         f"{SEPARATOR}\n"
@@ -603,6 +618,7 @@ def handle_status_command(bot: TelegramBot):
         f"• *Auto BUY/SELL* : {auto_exec_line}\n"
         f"• *Biaya entry*   : {costs_label}\n"
         + ai_budget_line +
+        profit_lock_line +
         f"• *Host Runner*   : *{env_str}*\n"
         f"• *Akun / Server* : `{acc.get('login')}` ({acc.get('server')})\n"
         f"• *Saldo (USC)*   : `{float(acc.get('balance') or 0.0):.2f} USC` (~Rp {int(float(acc.get('balance') or 0.0)*rate):,})\n"

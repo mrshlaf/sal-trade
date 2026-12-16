@@ -1279,10 +1279,65 @@ class LineByLineAuditFixTests(unittest.TestCase):
             engine.handle_check_buy_command(bot)
 
         full_msg = "\n".join(c.args[0] for c in bot.send_message.call_args_list)
-        self.assertIn("*Skor*:", full_msg)
+        self.assertIn("*Skor*", full_msg)
         self.assertIn("Syarat ≥ `75` + AI ≥ `72%`", full_msg)
         self.assertIn("Batas 2 posisi searah SELL penuh", full_msg)
         self.assertIn("Sudah Ada Posisi Terbuka", full_msg)
+        # Verify balanced Telegram Markdown V1 (never raw unmatched asterisks or underscores outside `...`)
+        import re as _re
+        for msg_chunk in (c.args[0] for c in bot.send_message.call_args_list):
+            no_code = _re.sub(r"`[^`]*`", "", msg_chunk)
+            self.assertEqual(msg_chunk.count("`") % 2, 0)
+            self.assertEqual(no_code.count("*") % 2, 0)
+            self.assertEqual(no_code.count("_") % 2, 0)
+
+    def test_daily_profit_lock_ratchets_tiers_halts_and_resets_next_day(self):
+        import tempfile
+        from sal_trade import risk_guardian as rg
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = os.path.join(tmp, "risk_state.json")
+            cfg = _quant_cfg()
+            cfg["max_daily_loss_usc"] = 60.6
+            cfg["strict_midnight_baseline"] = False
+            cfg["daily_profit_lock"] = {
+                "enabled": True,
+                "tiers": [
+                    {"trigger_usc": 60.0, "lock_floor_usc": 30.0},
+                    {"trigger_usc": 90.0, "lock_floor_usc": 65.0},
+                ],
+            }
+            with patch.object(rg, "STATE_PATH", state_path), \
+                 patch.object(rg, "load_config", return_value=cfg), \
+                 patch.object(rg, "get_open_positions", return_value=[]), \
+                 patch.object(rg, "calculate_reserved_risk", return_value=0.0):
+                # 1. Peak reaches +62 USC -> floor locks at +30 USC, still open to trade
+                with patch.object(rg, "get_today_deals_profit", return_value=62.0):
+                    s1 = rg.sync_risk_status()
+                self.assertFalse(s1["halted"])
+                self.assertEqual(s1["daily_peak_pnl_usc"], 62.0)
+                self.assertEqual(s1["profit_lock_floor_usc"], 30.0)
+
+                # 2. Peak advances to +95 USC -> ratchet lifts floor to +65 USC
+                with patch.object(rg, "get_today_deals_profit", return_value=95.0):
+                    s2 = rg.sync_risk_status()
+                self.assertFalse(s2["halted"])
+                self.assertEqual(s2["daily_peak_pnl_usc"], 95.0)
+                self.assertEqual(s2["profit_lock_floor_usc"], 65.0)
+
+                # 3. PnL pulls back to +64.5 USC (<= 65 floor) -> halts new entries
+                with patch.object(rg, "get_today_deals_profit", return_value=64.5):
+                    s3 = rg.sync_risk_status()
+                self.assertTrue(s3["halted"])
+                self.assertEqual(s3["halt_type"], "daily_profit_lock")
+                self.assertIn("+65.00 USC", s3["halt_reason"])
+
+                # 4. Next day rollover automatically clears daily_profit_lock halt
+                with patch.object(rg, "day_window", return_value=(None, None, "2099-01-01")):
+                    s_next = rg.load_risk_state(persist=False)
+                self.assertFalse(s_next["halted"])
+                self.assertIsNone(s_next["profit_lock_floor_usc"])
+                self.assertEqual(s_next["daily_peak_pnl_usc"], 0.0)
 
 
 if __name__ == "__main__":

@@ -184,7 +184,10 @@ function renderLiveSummary(payload) {
     const pnlNode = el('live-daily-pnl');
     pnlNode.textContent = `${totalPnl >= 0 ? '🟢' : '🔴'} ${money.format(totalPnl)} USC`;
     pnlNode.className = `live-value ${tone(totalPnl)}`;
-    el('live-risk-sub').textContent = `Sisa kuota ${number.format(remaining)} USC · Realized ${money.format(realized)} | Float ${money.format(floating)}`;
+    const lockText = (risk.profit_lock_floor_usc !== null && risk.profit_lock_floor_usc !== undefined)
+      ? ` · 🔒 Lock +${number.format(risk.profit_lock_floor_usc)} USC`
+      : '';
+    el('live-risk-sub').textContent = `Sisa kuota ${number.format(remaining)} USC · Realized ${money.format(realized)} | Float ${money.format(floating)}${lockText}`;
   }
 
   const maxCost = Number(cfg?.aiMaxDailyCostIdr ?? 500);

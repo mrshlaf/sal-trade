@@ -1824,28 +1824,37 @@ def handle_check_buy_command(bot: TelegramBot):
             if not eff_blocker and setup.get("has_setup") and last_e and str(last_e.get("decision") or "").startswith("REJECTED_AI"):
                 eff_blocker = str(last_e.get("reason") or "Ditolak AI Filter")
 
+            last_e_meta = ""
+            if last_e:
+                age_sec = max(0, int(now - float(last_e.get("observed_at", now))))
+                last_e_meta = f" · Scan {age_sec}s lalu"
+            ai_badge = ""
+            if last_c and last_c.get("ai_status") and last_c["ai_status"] != "not_checked":
+                ai_badge = f" · AI `{_safe_tg_text(last_c['ai_status'])}`"
+            rvol_short_txt = "N/A" if qm["rvol_text"] == "N/A" else f"{float(qm['rvol']):.2f}x"
+            rvol_frag = f"RVOL `{rvol_short_txt}`"
+            ts_str = f"TS `{qm['trend_strength']:.2f}/{float(qt_cfg.get('min_trend_strength', 0.48)):.2f}`"
+
             if setup.get("has_setup"):
                 sig_dir = setup.get("direction")
                 arrow = "🔵" if sig_dir == "BUY" else "🟡"
-                status_text = f"⏸️ Tertahan: `{eff_blocker}`" if eff_blocker else "🚀 Lolos Teknis — Siap dievaluasi AI / eksekusi"
+                safe_blocker = _safe_tg_text(eff_blocker) if eff_blocker else ""
+                status_text = f"⏸️ `{safe_blocker}`" if safe_blocker else "🚀 `Siap eksekusi`"
                 pair_blocks.append(
-                    f"• `{s}`: {arrow} *Kandidat {sig_dir}* | {score_icon} *Skor*: {req_line}\n"
-                    f"  ├ *Rincian*    : {sc['checks_line']}\n"
-                    f"  ├ *Indikator*  : {reg_icon} `{qm['regime']}` · EMA `{qm['ema_fast']:.{digits}f}`/`{qm['ema_slow']:.{digits}f}` · RVOL `{qm['rvol_text']}`\n"
-                    f"  ├ *AI Filter*  : `{ai_note}`\n"
-                    f"  └ *Keputusan*  : {status_text}"
+                    f"• `{s}` {arrow} *{sig_dir}* | {score_icon} *Skor* {req_line}\n"
+                    f"  ├ {sc['checks_line']} · {rvol_frag}\n"
+                    f"  └ {status_text}{ai_badge}{last_e_meta}"
                 )
             else:
-                reason = setup.get("reason", "Menunggu setup Quant Trend")
+                reason = _safe_tg_text(setup.get("reason", "Menunggu setup Quant Trend"))
                 side_label = sc["side_hint"]
                 if eff_blocker:
-                    reason = f"{eff_blocker} (Teknis: {reason})"
+                    reason = f"{_safe_tg_text(eff_blocker)} ({reason})"
                 pair_blocks.append(
-                    f"• `{s}`: ⏳ *STANDBY ({side_label})* | {score_icon} *Skor*: {req_line}\n"
-                    f"  ├ *Rincian*    : {sc['checks_line']}\n"
-                    f"  ├ *Indikator*  : {reg_icon} `{qm['regime']}` · EMA `{qm['ema_fast']:.{digits}f}`/`{qm['ema_slow']:.{digits}f}` · RVOL `{qm['rvol_text']}`\n"
-                    f"  ├ *AI Filter*  : `{ai_note}`\n"
-                    f"  └ *Kenapa Hold*: `{reason}`"
+                    f"• `{s}` ⏳ *HOLD ({side_label})* | {score_icon} *Skor* {req_line}\n"
+                    f"  ├ {reg_icon} `{qm['regime']}` · {ts_str} · {rvol_frag}\n"
+                    f"  ├ {sc['checks_line']}\n"
+                    f"  └ ⏸️ `{reason}`{ai_badge}{last_e_meta}"
                 )
             continue
 
@@ -1900,19 +1909,7 @@ def handle_check_buy_command(bot: TelegramBot):
     if protect["global_pause"]:
         blockers.append("Rem global aktif")
     summary = " · ".join(blockers) if blockers else "Pemeriksaan teknikal selesai"
-    footer = f"\n\n{summary}. Pratinjau dihitung tanpa panggilan AI atau pengiriman order."
-    for symbol in target_symbols:
-        status = LAST_ENTRY_DECISION.get(symbol)
-        if status:
-            stamp = datetime.fromtimestamp(status["observed_at"], timezone.utc).strftime("%H:%M:%S UTC")
-            age = max(0, int(now - status["observed_at"]))
-            footer += (
-                f"\n• {symbol} · {stamp} ({age}s lalu) · {status['decision']}"
-                f" · {status.get('reason') or '—'}"
-            )
-            candidate = LAST_CANDLE_DECISION.get(symbol)
-            if candidate and candidate is not status:
-                footer += f"\n  Candle {candidate['time']} · {candidate['decision']} · AI {candidate['ai_status']}"
+    footer = f"\n{SEPARATOR}\nℹ️ *{_safe_tg_text(summary)}.* Pratinjau lokal tanpa panggilan AI baru."
     part = header_block
     for block in [*pair_blocks, footer]:
         if len(part) + len(block) > 3600:

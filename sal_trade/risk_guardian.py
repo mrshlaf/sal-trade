@@ -78,7 +78,10 @@ def load_risk_state(*, persist: bool = True) -> Dict[str, Any]:
         "risk_basis_available": False,
         "risk_pnl_usc": None,
         "flat_recovery": None,
-        "realized_pnl_offset": 0.0
+        "realized_pnl_offset": 0.0,
+        "daily_peak_pnl_usc": 0.0,
+        "profit_lock_floor_usc": None,
+        "profit_lock_triggered": False,
     }
     if config_error:
         default_state.update(halted=True, halt_type="config_error", halt_reason=config_error)
@@ -98,7 +101,7 @@ def load_risk_state(*, persist: bool = True) -> Dict[str, Any]:
                     if config_error and not data.get("halted"):
                         data.update(halted=True, halt_type="config_error", halt_reason=config_error)
                     return data
-                if data.get("halted") and data.get("halt_type") not in ("daily_loss", "config_error"):
+                if data.get("halted") and data.get("halt_type") not in ("daily_loss", "daily_profit_lock", "config_error"):
                     default_state.update(halted=True, halt_type=data.get("halt_type", "manual"),
                                          halt_reason=data.get("halt_reason"))
         except (ValueError, TypeError, OSError):
@@ -411,7 +414,13 @@ def sync_risk_status() -> Dict[str, Any]:
                                            if state["data_available"] else 0.0)
 
     # Circuit Breaker Evaluation
-    # Triggers when total_pnl <= -base_daily_loss (meaning all profits have been lost AND the entire base daily loss limit has been exhausted)
+    # 1. Daily Profit Lock (ratcheting floor when intraday profit crosses configured tiers)
+    _apply_daily_profit_lock(
+        cfg, state, total_pnl, realized_pnl, floating_pnl,
+        basis_known=basis_known, data_available=state["data_available"],
+    )
+
+    # 2. Daily Loss Limit (triggers when total_pnl <= -base_daily_loss)
     if total_pnl <= -base_daily_loss:
         if not state.get("halted"):
             state["halted"] = True
@@ -426,6 +435,64 @@ def sync_risk_status() -> Dict[str, Any]:
                 print(f"[CIRCUIT BREAKER TRIGGERED] {state['halt_reason']}")
 
     return _persist_status(state)
+
+
+def _apply_daily_profit_lock(
+    cfg: dict,
+    state: Dict[str, Any],
+    total_pnl: float,
+    realized_pnl: float,
+    floating_pnl: float,
+    *,
+    basis_known: bool,
+    data_available: bool,
+) -> None:
+    """Ratchets intraday profit floor upward across tiers and halts new entries if pulled back to floor."""
+    lock_cfg = (cfg or {}).get("daily_profit_lock") or {}
+    if not lock_cfg.get("enabled", False) or not basis_known or not data_available:
+        return
+    raw_tiers = lock_cfg.get("tiers") or []
+    tiers: List[Tuple[float, float]] = []
+    for item in raw_tiers:
+        if not isinstance(item, dict):
+            continue
+        try:
+            trig = float(item["trigger_usc"])
+            floor = float(item["lock_floor_usc"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if math.isfinite(trig) and math.isfinite(floor) and trig > 0:
+            tiers.append((trig, floor))
+    if not tiers:
+        return
+    tiers.sort(key=lambda pair: pair[0])
+
+    prev_peak = float(state.get("daily_peak_pnl_usc") or 0.0)
+    peak = round(max(prev_peak, float(total_pnl), 0.0), 2)
+    state["daily_peak_pnl_usc"] = peak
+
+    prev_floor = state.get("profit_lock_floor_usc")
+    new_floor = float(prev_floor) if isinstance(prev_floor, (int, float)) and math.isfinite(prev_floor) else None
+    for trig, floor in tiers:
+        if peak >= trig:
+            new_floor = floor if new_floor is None else max(new_floor, floor)
+
+    state["profit_lock_floor_usc"] = round(new_floor, 2) if new_floor is not None else None
+    if new_floor is not None and total_pnl <= new_floor:
+        state["profit_lock_triggered"] = True
+        if not state.get("halted"):
+            state["halted"] = True
+            state["halt_type"] = "daily_profit_lock"
+            state["halt_reason"] = (
+                f"Kunci Profit Harian (+{new_floor:.2f} USC) tersentuh dari puncak +{peak:.2f} USC: "
+                f"Total PnL {total_pnl:+.2f} USC (Realized {realized_pnl:+.2f}, Float {floating_pnl:+.2f})"
+            )
+            try:
+                print(f"🎯 DAILY PROFIT LOCK TRIGGERED: {state['halt_reason']}")
+            except UnicodeEncodeError:
+                print(f"[DAILY PROFIT LOCK TRIGGERED] {state['halt_reason']}")
+    else:
+        state["profit_lock_triggered"] = False
 
 
 def validate_order(symbol: str, direction: str, volume: float, entry: float, sl: float, tp: float, *, require_broker_pricing: bool = False, setup_info: Optional[dict] = None) -> Tuple[bool, str, Dict[str, Any]]:
@@ -668,6 +735,10 @@ def reset_daily_risk(offset_loss: bool = False) -> Dict[str, Any]:
     """
     state = load_risk_state()
     state.update(halted=False, halt_type=None, halt_reason=None)
+    if offset_loss:
+        state["daily_peak_pnl_usc"] = 0.0
+        state["profit_lock_floor_usc"] = None
+        state["profit_lock_triggered"] = False
     cfg = load_config()
     strict_baseline = cfg.get("strict_midnight_baseline", True)
     if not strict_baseline:

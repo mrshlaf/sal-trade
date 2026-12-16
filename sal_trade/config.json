@@ -6,6 +6,19 @@
   "balance_currency": "USC",
   "budget": 751.38,
   "max_daily_loss_usc": 60.6,
+  "daily_profit_lock": {
+    "enabled": true,
+    "tiers": [
+      {
+        "trigger_usc": 60.0,
+        "lock_floor_usc": 30.0
+      },
+      {
+        "trigger_usc": 90.0,
+        "lock_floor_usc": 65.0
+      }
+    ]
+  },
   "strict_midnight_baseline": false,
   "intraday_flat_recovery": true,
   "max_loss_per_trade_usc": 22.0,
