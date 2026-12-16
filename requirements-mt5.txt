@@ -1,0 +1,5 @@
+MetaTrader5; sys_platform == 'win32'
+pandas>=2.2,<4
+numpy>=2,<3
+tzdata
+truststore>=0.10,<0.11

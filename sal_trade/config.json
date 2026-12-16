@@ -1,0 +1,216 @@
+{
+  "bot_name": "Sal-Trade MT5 Autonomous Bridge",
+  "version": "1.0.0",
+  "strategy_mode": "quant_trend",
+  "account_type": "cent",
+  "balance_currency": "USC",
+  "budget": 751.38,
+  "max_daily_loss_usc": 60.6,
+  "strict_midnight_baseline": false,
+  "intraday_flat_recovery": true,
+  "max_loss_per_trade_usc": 22.0,
+  "max_open_trades": 4,
+  "max_same_direction_positions": 3,
+  "max_positions_per_cluster": 1,
+  "reanchor_stops_on_fill": true,
+  "max_entry_drift_r": 0.35,
+  "min_reward_risk": 1.25,
+  "min_price_reward_risk": 1.25,
+  "min_net_reward_risk": 1.0,
+  "confluence_threshold_pct": 65.0,
+  "trade_costs": {
+    "require_configured": true,
+    "default": {},
+    "symbols": {}
+  },
+  "auto_execution": true,
+  "timeframe": "15m",
+  "scan_interval_sec": 30,
+  "symbol_cooldown_sec": 600,
+  "loss_cooldown_sec": 900,
+  "cluster_cooldown_sec": 180,
+  "bep_enabled": false,
+  "bep_trigger_r": 99.0,
+  "quant_trend": {
+    "ema_fast": 20,
+    "ema_slow": 50,
+    "rsi_period": 14,
+    "atr_period": 14,
+    "sl_atr_mult": 2.0,
+    "tp_rr": 2.0,
+    "min_volume_ratio": 0.75,
+    "min_trend_strength": 0.35,
+    "rsi_long_min": 40.0,
+    "rsi_long_max": 78.0,
+    "rsi_short_min": 22.0,
+    "rsi_short_max": 60.0,
+    "max_spread_to_sl": 0.25
+  },
+  "ai_filter": {
+    "openai": {
+      "enabled": true,
+      "base_url": "https://api.nusagate.com/v1/chat/completions",
+      "model": "deepseek-v4.1-flash",
+      "max_tokens": 350,
+      "max_daily_calls": 100,
+      "macro_cache_ttl_sec": 1800,
+      "min_confidence": 62.0,
+      "timeout_sec": 35.0,
+      "require_approval": true,
+      "allow_adaptive_sizing": true,
+      "min_risk_pct": 0.8,
+      "max_risk_pct": 1.8,
+      "min_sl_atr_mult": 1.6,
+      "max_sl_atr_mult": 2.5,
+      "min_tp_rr": 1.4,
+      "max_tp_rr": 2.8
+    },
+    "gemini": {
+      "enabled": false
+    }
+  },
+  "swing_donchian": {
+    "channel_period": 40,
+    "d1_fast_ema": 20,
+    "d1_slow_ema": 50,
+    "sl_atr_mult": 2.0,
+    "safety_tp_rr": 10.0,
+    "max_spread_to_sl": 0.25
+  },
+  "custom_exit": {
+    "enabled": false
+  },
+  "stop_loss": {
+    "atr_mult": 2.0
+  },
+  "take_profit": {
+    "target_rr": 10.0,
+    "crypto_target_rr": 10.0
+  },
+  "entry_filters": {
+    "max_trigger_candle_atr": null,
+    "max_ema21_distance_atr": null,
+    "htf_direction_filter": "aligned"
+  },
+  "protections": {
+    "symbol_performance": {
+      "enabled": true,
+      "since": "2026-12-15T00:00:00Z",
+      "lookback_trades": 30,
+      "min_trades": 15,
+      "min_expectancy_usc": 0.0,
+      "pause_hours": 12,
+      "lookback_days": 30
+    },
+    "stoploss_guard": {
+      "enabled": true,
+      "since": "2026-12-15T00:00:00Z",
+      "max_losses": 4,
+      "window_minutes": 360,
+      "pause_minutes": 180
+    }
+  },
+  "daily_report": {
+    "enabled": true,
+    "hour": 0,
+    "attach_files": true
+  },
+  "signal_logging": {
+    "enabled": true,
+    "horizon_minutes": 240,
+    "checkpoint_minutes": 60
+  },
+  "adversarial_debate": {
+    "enabled": false,
+    "check_htf_wicks": false,
+    "check_rsi_divergence": false,
+    "check_overextension": false
+  },
+  "volume_confirmation": {
+    "enabled": false,
+    "min_breakout_rvol": 1.1,
+    "dead_market_floor_rvol": 0.25,
+    "check_obv_trend": false
+  },
+  "symbol_probation": {
+    "enabled": false,
+    "max_consecutive_losses": 999,
+    "probation_duration_minutes": 0
+  },
+  "top_down_bounce": {
+    "enabled": false,
+    "use_swing_tp": false,
+    "min_swing_rr": 1.8,
+    "max_swing_rr": 3.0
+  },
+  "minimal_roi": {
+    "0": 10.0
+  },
+  "use_custom_stoploss": false,
+  "custom_stoploss_steps": [
+    [2.0, 0.5],
+    [3.5, 1.75],
+    [5.0, 3.0]
+  ],
+  "trailing_stop": {
+    "enabled": true,
+    "mode": "r_multiple",
+    "activation_r": 0.8,
+    "trail_distance_r": 0.45,
+    "atr_period": 14,
+    "atr_mult": 3.5
+  },
+  "partial_take_profit": {
+    "enabled": true,
+    "mode": "r_multiple",
+    "trigger_pnl_pct": 15.0,
+    "leverage": 15.0,
+    "trigger_r": 1.0,
+    "ratio": 0.5,
+    "move_sl_to_bep": true
+  },
+  "dynamic_lot_sizing": {
+    "enabled": true,
+    "risk_pct": 1.5,
+    "min_risk_usc": 2.0,
+    "max_risk_usc": 22.0,
+    "risk_tiering_enabled": false,
+    "tier1_min_confluence": 80.0,
+    "tier1_risk_pct": 2.0,
+    "tier2_risk_pct": 1.5,
+    "tier3_risk_pct": 1.0
+  },
+  "fixed_lots": {
+    "BTCUSDc": 0.01,
+    "ETHUSDc": 0.1,
+    "USOILc": 0.01,
+    "UKOILc": 0.01,
+    "XAUUSDc": 0.01,
+    "EURUSDc": 0.02,
+    "GBPUSDc": 0.02,
+    "USDJPYc": 0.02
+  },
+  "watched_symbols": [
+    "BTCUSDc",
+    "ETHUSDc",
+    "USOILc",
+    "UKOILc",
+    "XAUUSDc",
+    "EURUSDc",
+    "GBPUSDc",
+    "USDJPYc"
+  ],
+  "telegram": {
+    "chat_id": "REDACTED_TELEGRAM_CHAT_ID",
+    "owner_id": "REDACTED_TELEGRAM_CHAT_ID",
+    "rate_usd_to_idr": 165.0
+  },
+  "mt5": {
+    "magic": 777888,
+    "deviation": 20,
+    "auto_attach": true,
+    "expected_login": 159866853,
+    "expected_server": "Exness-MT5Real20"
+  },
+  "daily_timezone": "Asia/Jakarta"
+}

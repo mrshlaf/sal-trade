@@ -1,0 +1,47 @@
+# OS & Editor
+.DS_Store
+.idea/
+.vscode/
+.cursor/
+.codex/
+.claude/*.local.json
+.claude/**/*.log
+
+# Python & Environments
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
+.env
+.venv/
+.pytest_cache/
+.*_cache/
+.coverage
+htmlcov/
+
+# Node / Dashboard
+node_modules/
+
+# Sal-Trade Private Credentials & Runtime State
+sal_trade/secrets.json
+sal_trade/costs.local.json
+sal_trade/daily_baselines.json
+sal_trade/risk_state.json
+sal_trade/entry_journal.json
+sal_trade/ai_call_budget.json
+sal_trade/report_state.json
+sal_trade/probation_state.json
+sal_trade/telemetry_state.json
+sal_trade/shadow_pending.json
+sal_trade/*.csv*
+sal_trade/*.tmp
+sal_trade/*.lock
+
+# Logs, Backups & Research Outputs
+*.log
+backups/
+mt5_reports/
+research_data/
+research_reports/

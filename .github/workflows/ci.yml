@@ -1,0 +1,57 @@
+name: Sal-Trade MT5 CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}"
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  offline-tests:
+    name: "Offline Regression & Readiness (Windows)"
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: "pip"
+          cache-dependency-path: "requirements-mt5.txt"
+
+      - name: Install MT5 bridge dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-mt5.txt
+
+      - name: Run full offline unit test suite (TEST_BOT.bat)
+        run: cmd /c TEST_BOT.bat nopause
+
+      - name: Run Web Dashboard tests
+        run: npm --prefix dashboard test
+
+      - name: Verify cost profile initialization & readiness
+        shell: pwsh
+        run: |
+          $tmpDir = Join-Path $env:RUNNER_TEMP "mt5-cost-check"
+          New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+          Copy-Item "sal_trade\config.json" (Join-Path $tmpDir "config.json")
+          python scripts/configure_mt5_costs.py --config (Join-Path $tmpDir "config.json") --profile observed
+          python scripts/configure_mt5_costs.py --config (Join-Path $tmpDir "config.json") --check
+          $env:SAL_TRADE_TELEGRAM_TOKEN = "123456:CICheckDummyTokenOnly"
+          python -c "from pathlib import Path; from sal_trade.credentials import load_config_file, telegram_settings; from sal_trade.cost_settings import cost_readiness; cfg = load_config_file(Path(r'$tmpDir\config.json')); telegram_settings(cfg); res = cost_readiness(cfg); assert all(v['ready'] for v in res.values()), res; print('CI config & cost readiness OK:', len(res), 'symbols')"

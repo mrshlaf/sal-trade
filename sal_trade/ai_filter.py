@@ -1,0 +1,408 @@
+"""ai_filter.py - Fail-closed OpenAI quantitative signal filter & adaptive sizer."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from pathlib import Path
+import json
+import math
+import re
+import threading
+import time
+import urllib.error
+import urllib.request
+from typing import Any, Callable, Dict, Optional
+
+from sal_trade.credentials import openai_settings
+from sal_trade.tls import create_tls_context
+from sal_trade.runtime import atomic_json
+
+_SYSTEM_PROMPT = (
+    "Crypto/Commodity/FX 2-tier Bull-vs-Bear Risk Manager. Weigh bull vs bear cases across "
+    "regime, trend_strength, fast/slow EMA, ADX, RSI, volume_ratio, HTF (5m/1h), and spread/ATR. "
+    "Scale risk_pct strictly by conviction (Quality A: high, B: moderate, C: minimal). "
+    "Reply strictly with one JSON object:\n"
+    '{"approve":bool,"confidence":0-100,"quality":"A"|"B"|"C",'
+    '"risk_pct":num,"sl_atr_mult":num,"tp_rr":num,"reason":concise_under_16_words}'
+)
+
+_BUDGET_LOCK = threading.Lock()
+_DAILY_CALL_STATE: Dict[str, Any] = {"day": None, "count": 0}
+_MACRO_CACHE: Dict[tuple, tuple[float, Dict[str, Any]]] = {}
+CALL_BUDGET_PATH = Path(__file__).with_name("ai_call_budget.json")
+
+
+def reset_macro_cache() -> None:
+    """Clears the 2-tier per-symbol macro AI decision cache."""
+    with _BUDGET_LOCK:
+        _MACRO_CACHE.clear()
+
+
+def reset_daily_call_budget(*, clear_file: bool = False) -> None:
+    """Resets in-memory daily AI API call counter (UTC day) and macro cache."""
+    with _BUDGET_LOCK:
+        _DAILY_CALL_STATE["day"] = None
+        _DAILY_CALL_STATE["count"] = 0
+        _MACRO_CACHE.clear()
+        if clear_file and CALL_BUDGET_PATH.exists():
+            CALL_BUDGET_PATH.unlink()
+
+
+def _consume_daily_call_slot(max_daily_calls: int, *, persist=False) -> bool:
+    if max_daily_calls <= 0:
+        return True
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    with _BUDGET_LOCK:
+        state = _DAILY_CALL_STATE
+        if persist:
+            try:
+                with CALL_BUDGET_PATH.open(encoding="utf-8") as source:
+                    state = json.load(source)
+            except FileNotFoundError:
+                state = {}
+        count = state.get("count", 0) if state.get("day") == today else 0
+        if type(count) is not int or count < 0:
+            raise ValueError("Invalid AI call counter")
+        if count >= max_daily_calls:
+            return False
+        next_state = {"day": today, "count": count + 1}
+        if persist:
+            atomic_json(CALL_BUDGET_PATH, next_state)
+        else:
+            _DAILY_CALL_STATE.update(next_state)
+        return True
+
+
+def _finite_float(value: Any, default: Optional[float]) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if math.isfinite(parsed) else default
+
+
+def _clamp_or_default(value: Any, default: float, min_val: float, max_val: float) -> tuple[float, bool]:
+    parsed = _finite_float(value, None)
+    if parsed is None:
+        return default, False
+    lo = min(min_val, max_val)
+    hi = max(min_val, max_val)
+    return min(hi, max(lo, parsed)), True
+
+
+def _redact_secret(text: str, api_key: str) -> str:
+    if api_key and api_key in text:
+        return text.replace(api_key, "[REDACTED]")
+    return text
+
+
+def _default_requester(url: str, payload: Dict[str, Any], headers: Dict[str, str], timeout: float) -> Dict[str, Any]:
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    ctx = create_tls_context()
+    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+        raw_bytes = resp.read()
+    return json.loads(raw_bytes.decode("utf-8"))
+
+
+def _extract_decision_json(response: Any) -> Dict[str, Any]:
+    if isinstance(response, (bytes, bytearray)):
+        response = response.decode("utf-8")
+    if isinstance(response, str):
+        response = json.loads(response)
+    if not isinstance(response, dict):
+        raise ValueError("OpenAI response is not a JSON object")
+
+    if "choices" in response:
+        choices = response.get("choices")
+        if not isinstance(choices, list) or not choices:
+            raise ValueError("OpenAI response missing choices")
+        first = choices[0]
+        if not isinstance(first, dict):
+            raise ValueError("OpenAI choice entry invalid")
+        message = first.get("message")
+        if not isinstance(message, dict) or "content" not in message:
+            raise ValueError("OpenAI choice missing message content")
+        content = message["content"]
+        if isinstance(content, list):
+            parts = []
+            for item in content:
+                if isinstance(item, dict) and item.get("type") in (None, "text", "output_text"):
+                    txt = item.get("text") or item.get("content")
+                    if isinstance(txt, str):
+                        parts.append(txt)
+                elif isinstance(item, str):
+                    parts.append(item)
+            content = "\n".join(parts)
+        if isinstance(content, str):
+            text = re.sub(r"<think>[\s\S]*?</think>", "", content, flags=re.IGNORECASE).strip()
+            if text.startswith("```"):
+                lines = [ln for ln in text.splitlines() if not ln.strip().startswith("```")]
+                text = "\n".join(lines).strip()
+            if not text:
+                finish = first.get("finish_reason")
+                raise ValueError(f"OpenAI empty content (finish_reason={finish})")
+            try:
+                parsed = json.loads(text)
+            except json.JSONDecodeError:
+                start_idx = text.find("{")
+                end_idx = text.rfind("}")
+                if start_idx != -1 and end_idx > start_idx:
+                    parsed = json.loads(text[start_idx : end_idx + 1])
+                else:
+                    raise
+        elif isinstance(content, dict):
+            parsed = content
+        else:
+            raise ValueError("OpenAI message content invalid")
+        if not isinstance(parsed, dict):
+            raise ValueError("OpenAI decision JSON must be an object")
+        return parsed
+
+    if "approve" in response:
+        return response
+
+    raise ValueError("OpenAI response missing choices/approve")
+
+
+def _config_defaults(config: Optional[dict]) -> tuple[float, float, float]:
+    cfg = config or {}
+    dyn_cfg = cfg.get("dynamic_lot_sizing") if isinstance(cfg.get("dynamic_lot_sizing"), dict) else {}
+    qt_cfg = cfg.get("quant_trend") if isinstance(cfg.get("quant_trend"), dict) else {}
+    default_risk_pct = _finite_float(dyn_cfg.get("risk_pct"), 1.5) or 1.5
+    default_sl_atr = _finite_float(qt_cfg.get("sl_atr_mult"), 2.0) or 2.0
+    default_tp_rr = _finite_float(qt_cfg.get("tp_rr"), 2.0) or 2.0
+    return float(default_risk_pct), float(default_sl_atr), float(default_tp_rr)
+
+
+def evaluate_ai_filter(
+    context: Dict[str, Any],
+    config: Optional[dict] = None,
+    *,
+    requester: Optional[Callable[[str, Dict[str, Any], Dict[str, str], float], Any]] = None,
+) -> Dict[str, Any]:
+    """Evaluates a trade candidate using OpenAI Chat Completions with fail-closed validation.
+
+    Note: `ai_filter.gemini.enabled` is respected by never calling Gemini when False;
+    Gemini is not active/supported in this build even if flagged True in config.
+    """
+    cfg = config or {}
+    default_risk_pct, default_sl_atr, default_tp_rr = _config_defaults(cfg)
+
+    ai_cfg = cfg.get("ai_filter") if isinstance(cfg.get("ai_filter"), dict) else {}
+    gemini_cfg = ai_cfg.get("gemini") if isinstance(ai_cfg.get("gemini"), dict) else {}
+    _gemini_enabled = bool(gemini_cfg.get("enabled", False))  # Gemini inactive in this build
+
+    settings = openai_settings(cfg)
+    if not settings["enabled"]:
+        return {
+            "enabled": False,
+            "provider": "none",
+            "mode": "disabled",
+            "approved": True,
+            "confidence": None,
+            "confidence_raw": None,
+            "quality": "A",
+            "risk_pct": default_risk_pct,
+            "sl_atr_mult": default_sl_atr,
+            "tp_rr": default_tp_rr,
+            "reason": "AI filter disabled",
+            "status": "disabled",
+            "adaptive_applied": False,
+        }
+
+    api_key = settings["api_key"]
+    fail_closed_approved = not settings["require_approval"]
+
+    if not api_key:
+        return {
+            "enabled": True,
+            "provider": "openai",
+            "mode": "live",
+            "approved": fail_closed_approved,
+            "confidence": None,
+            "confidence_raw": None,
+            "confidence_min": settings["min_confidence"],
+            "quality": "C",
+            "risk_pct": default_risk_pct,
+            "sl_atr_mult": default_sl_atr,
+            "tp_rr": default_tp_rr,
+            "reason": "OpenAI API key missing",
+            "status": "unavailable",
+            "reason_code": "AI_KEY_MISSING",
+            "adaptive_applied": False,
+        }
+
+    macro_ttl = float(settings.get("macro_cache_ttl_sec", 0.0) or 0.0)
+    macro_key = None
+    if macro_ttl > 0:
+        ctx = context or {}
+        macro_key = (
+            str(settings["model"]),
+            str(ctx.get("symbol") or ""),
+            str(ctx.get("direction") or "").upper(),
+            str(ctx.get("htf_bias") or "").upper(),
+        )
+        with _BUDGET_LOCK:
+            cached_item = _MACRO_CACHE.get(macro_key)
+            if cached_item is not None and (time.monotonic() - cached_item[0]) < macro_ttl:
+                cached_result = dict(cached_item[1])
+                cached_result["mode"] = "live_cached"
+                cached_result["cache_hit"] = True
+                return cached_result
+
+    try:
+        has_slot = _consume_daily_call_slot(int(settings["max_daily_calls"]), persist=requester is None)
+        budget_error = False
+    except (OSError, ValueError, AttributeError):
+        has_slot = False
+        budget_error = True
+    if not has_slot:
+        return {
+            "enabled": True,
+            "provider": "openai",
+            "mode": "live",
+            "approved": fail_closed_approved,
+            "confidence": None,
+            "confidence_raw": None,
+            "confidence_min": settings["min_confidence"],
+            "quality": "C",
+            "risk_pct": default_risk_pct,
+            "sl_atr_mult": default_sl_atr,
+            "tp_rr": default_tp_rr,
+            "reason": ("AI call counter unavailable" if budget_error
+                       else f"AI daily call cap reached ({settings['max_daily_calls']})"),
+            "status": "unavailable",
+            "reason_code": "AI_BUDGET_UNAVAILABLE" if budget_error else "AI_BUDGET_EXHAUSTED",
+            "adaptive_applied": False,
+        }
+
+    url = settings["base_url"]
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "model": settings["model"],
+        "temperature": 0.1,
+        "max_tokens": int(settings["max_tokens"]),
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": _SYSTEM_PROMPT},
+            {"role": "user", "content": json.dumps(context or {}, default=str, separators=(",", ":"))},
+        ],
+    }
+    model_lower = str(settings["model"] or "").lower()
+    if any(tag in model_lower for tag in ("glm", "deepseek", "qwen")):
+        # Prevent thinking/reasoning models from exhausting max_tokens before emitting JSON.
+        payload["thinking"] = {"type": "disabled"}
+
+    call = requester or _default_requester
+    started = time.monotonic()
+    usage_meta: Dict[str, Any] = {}
+    try:
+        response = call(url, payload, headers, float(settings["timeout_sec"]))
+        latency_ms = round((time.monotonic() - started) * 1000.0, 1)
+        if isinstance(response, dict) and isinstance(response.get("usage"), dict):
+            raw_usage = response["usage"]
+            usage_meta = {
+                k: raw_usage[k]
+                for k in ("prompt_tokens", "completion_tokens", "total_tokens", "cost_idr", "cost_milli_idr")
+                if isinstance(raw_usage.get(k), (int, float)) and not isinstance(raw_usage.get(k), bool)
+            }
+        raw = _extract_decision_json(response)
+
+        confidence = _finite_float(raw.get("confidence"), None)
+        if confidence is None or not 0.0 <= confidence <= 100.0:
+            raise ValueError("OpenAI confidence must be in [0, 100]")
+        approve_flag = raw.get("approve")
+        if not isinstance(approve_flag, bool):
+            raise ValueError("OpenAI approve field must be a JSON boolean")
+        approved = approve_flag and confidence >= settings["min_confidence"]
+
+        quality_raw = str(raw.get("quality") or "").strip().upper()
+        quality = quality_raw if quality_raw in ("A", "B", "C") else ("B" if approved else "C")
+
+        raw_reason = str(raw.get("reason") or "").strip()
+        if not raw_reason:
+            raw_reason = "Approved by OpenAI filter" if approved else "Rejected by OpenAI filter"
+        reason = _redact_secret(raw_reason, api_key)
+
+        if settings["allow_adaptive_sizing"] and approved:
+            quality_cap = settings["max_risk_pct"]
+            if quality == "B":
+                quality_cap = min(quality_cap, max(settings["min_risk_pct"], default_risk_pct))
+            elif quality == "C":
+                quality_cap = settings["min_risk_pct"]
+            risk_pct, r_applied = _clamp_or_default(
+                raw.get("risk_pct"), default_risk_pct, settings["min_risk_pct"], quality_cap
+            )
+            sl_atr_mult, s_applied = _clamp_or_default(
+                raw.get("sl_atr_mult"), default_sl_atr, settings["min_sl_atr_mult"], settings["max_sl_atr_mult"]
+            )
+            tp_rr, t_applied = _clamp_or_default(
+                raw.get("tp_rr"), default_tp_rr, settings["min_tp_rr"], settings["max_tp_rr"]
+            )
+            adaptive_applied = bool(r_applied or s_applied or t_applied)
+        else:
+            risk_pct = default_risk_pct
+            sl_atr_mult = default_sl_atr
+            tp_rr = default_tp_rr
+            adaptive_applied = False
+
+        result = {
+            "enabled": True,
+            "provider": "openai",
+            "mode": "live",
+            "approved": approved,
+            "model_approved": approve_flag,
+            "confidence_raw": confidence,
+            "confidence_min": settings["min_confidence"],
+            "confidence": confidence,
+            "requested_risk_pct": _finite_float(raw.get("risk_pct"), None),
+            "status": "approved" if approved else "rejected",
+            "reason_code": ("AI_APPROVED" if approved else "AI_CONFIDENCE_LOW" if approve_flag else "AI_REJECTED"),
+            "quality": quality,
+            "risk_pct": round(float(risk_pct), 4),
+            "sl_atr_mult": round(float(sl_atr_mult), 4),
+            "tp_rr": round(float(tp_rr), 4),
+            "reason": reason,
+            "latency_ms": latency_ms,
+            "usage": usage_meta,
+            "adaptive_applied": adaptive_applied,
+        }
+        if macro_key is not None and macro_ttl > 0:
+            with _BUDGET_LOCK:
+                _MACRO_CACHE[macro_key] = (time.monotonic(), dict(result))
+        return result
+    except urllib.error.HTTPError as exc:
+        retryable = exc.code in (408, 429) or 500 <= exc.code < 600
+        err_msg = _redact_secret(f"HTTP {exc.code}: {exc.reason}", api_key)
+    except Exception as exc:
+        retryable = isinstance(exc, (TimeoutError, ConnectionError, urllib.error.URLError)) or (
+            isinstance(exc, ValueError) and "finish_reason=length" in str(exc)
+        )
+        err_msg = _redact_secret(f"{type(exc).__name__}: {exc}", api_key)
+    latency_ms = round((time.monotonic() - started) * 1000.0, 1)
+
+    return {
+        "enabled": True,
+        "provider": "openai",
+        "mode": "live",
+        "approved": fail_closed_approved,
+        "confidence": None,
+        "confidence_raw": None,
+        "confidence_min": settings["min_confidence"],
+        "quality": "C",
+        "risk_pct": default_risk_pct,
+        "sl_atr_mult": default_sl_atr,
+        "tp_rr": default_tp_rr,
+        "reason": f"OpenAI error: {err_msg}",
+        "status": "unavailable",
+        "reason_code": "AI_PROVIDER_ERROR",
+        "latency_ms": latency_ms,
+        "adaptive_applied": False,
+        "retryable": retryable and not fail_closed_approved,
+    }
