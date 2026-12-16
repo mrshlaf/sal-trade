@@ -1232,6 +1232,58 @@ class LineByLineAuditFixTests(unittest.TestCase):
                 mock_bep.assert_called_once_with(101)
                 self.assertIn("SL otomatis digeser ke BEP", bot.send_message.call_args.args[0])
 
+    def test_check_buy_shows_overall_score_and_threshold_for_all_symbols(self):
+        cfg = _quant_cfg()
+        cfg["watched_symbols"] = ["BTCUSDc", "GBPUSDc"]
+        cfg["max_open_trades"] = 4
+        cfg["max_same_direction_positions"] = 2
+        cfg["ai_filter"]["openai"]["min_confidence"] = 72.0
+
+        passed_setup = {
+            "has_setup": True, "symbol": "BTCUSDc", "strategy_mode": "quant_trend",
+            "direction": "SELL", "regime": "TRENDING", "trend_strength": 0.71,
+            "close": 43700.0, "ema_fast": 43800.0, "ema_slow": 44100.0,
+            "rsi": 35.0, "atr": 250.0, "rvol_raw": 1.9, "htf_bias": "BEARISH",
+        }
+        blocked_setup = {
+            "has_setup": False, "symbol": "GBPUSDc", "strategy_mode": "quant_trend",
+            "regime": "SIDEWAYS", "trend_strength": 0.17, "reason": "Sideways market (trend_strength < min)",
+            "close": 1.275, "ema_fast": 1.274, "ema_slow": 1.273,
+            "rsi": 48.0, "atr": 0.001, "rvol_raw": 1.5, "htf_bias": "NEUTRAL",
+        }
+        sc_pass = engine._score_quant_trend_candidate(passed_setup, engine._quant_trend_metrics(pd.DataFrame(), passed_setup, cfg), cfg)
+        sc_fail = engine._score_quant_trend_candidate(blocked_setup, engine._quant_trend_metrics(pd.DataFrame(), blocked_setup, cfg), cfg)
+        self.assertGreaterEqual(sc_pass["overall_score"], 75)
+        self.assertLess(sc_fail["overall_score"], 75)
+
+        bot = MagicMock()
+        bot.get_main_keyboard.return_value = {"keyboard": []}
+        dummy_df = pd.DataFrame({
+            "close": [100.0] * 60, "open": [100.0] * 60, "high": [101.0] * 60, "low": [99.0] * 60,
+        })
+        open_positions = [
+            {"ticket": 1, "symbol": "XAUUSDc", "direction": "SELL"},
+            {"ticket": 2, "symbol": "GBPUSDc", "direction": "SELL"},
+        ]
+        with patch.object(engine, "load_config", return_value=cfg), \
+             patch.object(engine, "get_account_summary", return_value={"connected": True, "trade_allowed": True, "algo_trading": True, "free_margin": 770.0}), \
+             patch.object(engine, "load_risk_state", return_value={"halted": False, "data_available": True, "available_entry_budget_usc": 81.85}), \
+             patch.object(engine, "get_open_positions", return_value=open_positions), \
+             patch.object(engine, "get_recent_loss_closes", return_value={}), \
+             patch.object(engine, "protection_status", return_value={"global_pause": None, "paused_symbols": {}}), \
+             patch.object(engine, "is_market_open", return_value=True), \
+             patch.object(engine, "get_current_quote", return_value={"spread_price": 0.1, "digits": 2}), \
+             patch.object(engine, "get_ohlcv", return_value=dummy_df), \
+             patch.object(engine, "get_multi_timeframe_ohlcv", return_value={}), \
+             patch.object(engine, "_evaluate_quant_trend_offline", side_effect=[passed_setup, blocked_setup]):
+            engine.handle_check_buy_command(bot)
+
+        full_msg = "\n".join(c.args[0] for c in bot.send_message.call_args_list)
+        self.assertIn("*Skor*:", full_msg)
+        self.assertIn("Syarat ≥ `75` + AI ≥ `72%`", full_msg)
+        self.assertIn("Batas 2 posisi searah SELL penuh", full_msg)
+        self.assertIn("Sudah Ada Posisi Terbuka", full_msg)
+
 
 if __name__ == "__main__":
     unittest.main()

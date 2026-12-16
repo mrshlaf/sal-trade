@@ -213,6 +213,100 @@ def _quant_trend_metrics(df: pd.DataFrame, setup: dict, cfg: dict) -> dict:
     }
 
 
+def _score_quant_trend_candidate(setup: dict, qm: dict, cfg: dict) -> dict:
+    """Computes transparent 0-100 overall technical entry score and gate breakdown."""
+    qt_cfg = (cfg or {}).get("quant_trend") or {}
+    min_ts = max(0.01, float(qt_cfg.get("min_trend_strength", 0.48)))
+    min_vol = max(0.01, float(qt_cfg.get("min_volume_ratio", 1.0)))
+    rsi_l_lo = float(qt_cfg.get("rsi_long_min", 45.0))
+    rsi_l_hi = float(qt_cfg.get("rsi_long_max", 72.0))
+    rsi_s_lo = float(qt_cfg.get("rsi_short_min", 28.0))
+    rsi_s_hi = float(qt_cfg.get("rsi_short_max", 55.0))
+
+    oa_cfg = ((cfg or {}).get("ai_filter") or {}).get("openai") or {}
+    ai_enabled = bool(oa_cfg.get("enabled", False))
+    ai_min_conf = float(oa_cfg.get("min_confidence", 72.0))
+
+    close_v = float(qm.get("close") or 0.0)
+    ema_f = float(qm.get("ema_fast") or 0.0)
+    ema_s = float(qm.get("ema_slow") or 0.0)
+    rsi_v = float(qm.get("rsi") or 50.0)
+    ts_v = float(qm.get("trend_strength") or 0.0)
+    rvol_raw = qm.get("rvol")
+    rvol_ok = rvol_raw is not None and np.isfinite(rvol_raw) and float(rvol_raw) >= min_vol
+    htf_bias = str(setup.get("htf_bias") or "UNAVAILABLE").upper()
+
+    if setup.get("has_setup") and setup.get("direction") in ("BUY", "SELL"):
+        side_hint = str(setup["direction"])
+    elif setup.get("direction_candidate") in ("BUY", "SELL"):
+        side_hint = str(setup["direction_candidate"])
+    elif ema_f > ema_s:
+        side_hint = "BUY"
+    elif ema_f < ema_s:
+        side_hint = "SELL"
+    else:
+        side_hint = "NETRAL"
+
+    ts_ok = ts_v >= min_ts
+    ema_ok = (side_hint == "BUY" and close_v > ema_f > ema_s) or (
+        side_hint == "SELL" and close_v < ema_f < ema_s
+    )
+    if side_hint == "BUY":
+        rsi_ok = rsi_l_lo <= rsi_v <= rsi_l_hi
+        rsi_range = f"[{rsi_l_lo:g}..{rsi_l_hi:g}]"
+        rsi_dist = max(0.0, rsi_l_lo - rsi_v, rsi_v - rsi_l_hi)
+    elif side_hint == "SELL":
+        rsi_ok = rsi_s_lo <= rsi_v <= rsi_s_hi
+        rsi_range = f"[{rsi_s_lo:g}..{rsi_s_hi:g}]"
+        rsi_dist = max(0.0, rsi_s_lo - rsi_v, rsi_v - rsi_s_hi)
+    else:
+        rsi_ok = False
+        rsi_range = "[—]"
+        rsi_dist = 20.0
+
+    ts_pts = (
+        20 + min(10, int(round(10.0 * max(0.0, ts_v - min_ts) / max(0.2, 1.0 - min_ts))))
+        if ts_ok else int(round(19.0 * min(1.0, ts_v / min_ts)))
+    )
+    if rvol_raw is not None and np.isfinite(rvol_raw):
+        rv = max(0.0, float(rvol_raw))
+        rvol_pts = (
+            18 + min(7, int(round(7.0 * max(0.0, rv - min_vol) / max(0.5, min_vol))))
+            if rvol_ok else int(round(17.0 * min(1.0, rv / min_vol)))
+        )
+        rvol_short = f"{rv:.2f}x"
+    else:
+        rvol_pts = 0
+        rvol_short = "N/A"
+    ema_pts = 20 if ema_ok else (8 if ema_f != ema_s else 0)
+    rsi_pts = 15 if rsi_ok else max(0, int(round(15.0 * max(0.0, 1.0 - rsi_dist / 15.0))))
+    htf_aligned = (side_hint == "BUY" and htf_bias == "BULLISH") or (side_hint == "SELL" and htf_bias == "BEARISH")
+    htf_pts = 10 if htf_aligned else (5 if htf_bias == "NEUTRAL" else 0)
+
+    raw_total = min(100, ts_pts + rvol_pts + ema_pts + rsi_pts + htf_pts)
+    tech_passed = bool(setup.get("has_setup"))
+    overall_score = max(75, raw_total) if tech_passed else min(raw_total, 74)
+
+    rvol_label = f"{rvol_short}/{min_vol:.2f}x {'✅' if rvol_ok else '❌'}"
+    checks_line = (
+        f"TS `{ts_v:.2f}/{min_ts:.2f}` {'✅' if ts_ok else '❌'} · "
+        f"RVOL `{rvol_label}` · "
+        f"EMA {'✅' if ema_ok else '❌'} · "
+        f"RSI `{rsi_v:.1f}` `{rsi_range}` {'✅' if rsi_ok else '❌'} · "
+        f"HTF `{htf_bias}`"
+    )
+    return {
+        "overall_score": overall_score,
+        "min_entry_score": 75,
+        "technical_passed": tech_passed,
+        "side_hint": side_hint,
+        "checks_line": checks_line,
+        "ai_enabled": ai_enabled,
+        "ai_min_conf": ai_min_conf,
+        "htf_bias": htf_bias,
+    }
+
+
 def shadow_skipped_symbol(symbol, cfg, tf, decision, reason, context):
     """For symbols paused by cooldown/protection: if a full setup would have fired,
     log it as a skipped signal so the pause itself can be evaluated later."""
@@ -1603,8 +1697,8 @@ def handle_check_buy_command(bot: TelegramBot):
     cap_icon = "🟢" if len(open_pos) < max_trades else "🔴"
     cap_desc = f"{len(open_pos)}/{max_trades} Posisi Aktif"
     same_cap = int(cfg.get("max_same_direction_positions") or 0)
+    counts = {"BUY": 0, "SELL": 0}
     if same_cap > 0:
-        counts = {"BUY": 0, "SELL": 0}
         for p in open_pos:
             eff_d = effective_exposure_direction(p.get("symbol", ""), p.get("direction", "BUY"))
             counts[eff_d] = counts.get(eff_d, 0) + 1
@@ -1643,33 +1737,34 @@ def handle_check_buy_command(bot: TelegramBot):
             pair_blocks.append(f"• `{s}`: 🔴 *Pasar Tutup* (Weekend/Holiday)")
             continue
 
+        gate_blocker = None
         if s in open_symbols:
-            pair_blocks.append(f"• `{s}`: ⚠️ *Sudah Ada Posisi Terbuka* (Menunggu TP/SL)")
-            continue
+            gate_blocker = "Sudah Ada Posisi Terbuka (Menunggu TP/SL)"
+        else:
+            s_cl = get_symbol_cluster(s)
+            if cluster_cap > 0 and cluster_counts.get(s_cl, 0) >= cluster_cap:
+                gate_blocker = f"Cluster {s_cl} penuh ({cluster_counts[s_cl]}/{cluster_cap})"
+            elif s in recent_losses and recent_losses[s] < loss_cooldown:
+                left_min = max(1, int((loss_cooldown - recent_losses[s]) // 60))
+                gate_blocker = f"Jeda setelah SL (~{left_min} menit lagi)"
+            elif s in protect["paused_symbols"]:
+                gate_blocker = f"Rapor simbol buruk: {protect['paused_symbols'][s]}"
+            else:
+                failed = LAST_FAILED.get(s)
+                if failed and now - failed[0] < FAILED_ORDER_BACKOFF_SEC:
+                    gate_blocker = f"Dijeda setelah order gagal: {failed[1][:60]}"
 
-        s_cl = get_symbol_cluster(s)
-        if cluster_cap > 0 and cluster_counts.get(s_cl, 0) >= cluster_cap:
-            pair_blocks.append(f"• `{s}`: ⏸️ *Cluster `{s_cl}` penuh* ({cluster_counts[s_cl]}/{cluster_cap} posisi aktif)")
-            continue
-
-        if s in recent_losses and recent_losses[s] < loss_cooldown:
-            left_min = max(1, int((loss_cooldown - recent_losses[s]) // 60))
-            pair_blocks.append(f"• `{s}`: ⏸️ *Jeda setelah SL* (~{left_min} menit lagi)")
-            continue
-
-        if s in protect["paused_symbols"]:
-            pair_blocks.append(f"• `{s}`: ⏸️ *Rapor simbol buruk*: {protect['paused_symbols'][s]}")
-            continue
-
-        failed = LAST_FAILED.get(s)
-        if failed and now - failed[0] < FAILED_ORDER_BACKOFF_SEC:
-            pair_blocks.append(f"• `{s}`: ⏸️ *Dijeda setelah order gagal*: `{failed[1][:80]}`")
+        if gate_blocker and not is_quant_trend:
+            pair_blocks.append(f"• `{s}`: ⏸️ *{gate_blocker}*")
             continue
 
         quote = get_current_quote(s)
         df = get_ohlcv(s, timeframe=tf, count=250, closed_only=True)
         if not quote or df is None or (isinstance(df, pd.DataFrame) and df.empty):
-            pair_blocks.append(f"• `{s}`: ⚠️ *Feed Data MT5 Tertunda*")
+            if gate_blocker:
+                pair_blocks.append(f"• `{s}`: ⏸️ *{gate_blocker}*")
+            else:
+                pair_blocks.append(f"• `{s}`: ⚠️ *Feed Data MT5 Tertunda*")
             continue
 
         if is_v4_swing:
@@ -1705,25 +1800,52 @@ def handle_check_buy_command(bot: TelegramBot):
             multi_tf = get_multi_timeframe_ohlcv(s, timeframes=["5m", "1h"], closed_only=True)
             setup = _evaluate_quant_trend_offline(s, df, quote, multi_tf, cfg)
             qm = _quant_trend_metrics(df, setup, cfg)
+            sc = _score_quant_trend_candidate(setup, qm, cfg)
             digits = int(quote.get("digits", 2) or 2)
             reg_icon = "🟢" if qm["regime"] == "TRENDING" else "🟡"
+            score_val = sc["overall_score"]
+            min_score = sc["min_entry_score"]
+            score_icon = "🟢" if sc["technical_passed"] else ("🟡" if score_val >= 60 else "🔴")
+            req_line = f"`{score_val}/100` (Syarat ≥ `{min_score}`" + (f" + AI ≥ `{sc['ai_min_conf']:.0f}%`" if sc["ai_enabled"] else "") + ")"
+
+            last_c = LAST_CANDLE_DECISION.get(s)
+            last_e = LAST_ENTRY_DECISION.get(s)
+            ai_note = ai_status_str
+            if last_c and last_c.get("ai_status"):
+                ai_note = f"{ai_status_str} · Terakhir: {last_c['ai_status']}"
+
+            eff_blocker = gate_blocker
+            if not eff_blocker and setup.get("has_setup") and same_cap > 0:
+                cand_eff = effective_exposure_direction(s, setup.get("direction", "BUY"))
+                if counts.get(cand_eff, 0) >= same_cap:
+                    eff_blocker = f"Batas {same_cap} posisi searah {cand_eff} penuh ({counts[cand_eff]}/{same_cap})"
+            if not eff_blocker and setup.get("has_setup") and len(open_pos) >= max_trades:
+                eff_blocker = f"Slot posisi penuh ({len(open_pos)}/{max_trades})"
+            if not eff_blocker and setup.get("has_setup") and last_e and str(last_e.get("decision") or "").startswith("REJECTED_AI"):
+                eff_blocker = str(last_e.get("reason") or "Ditolak AI Filter")
+
             if setup.get("has_setup"):
                 sig_dir = setup.get("direction")
                 arrow = "🔵" if sig_dir == "BUY" else "🟡"
+                status_text = f"⏸️ Tertahan: `{eff_blocker}`" if eff_blocker else "🚀 Lolos Teknis — Siap dievaluasi AI / eksekusi"
                 pair_blocks.append(
-                    f"• `{s}`: {arrow} *Kandidat teknikal {sig_dir}* 🚀\n"
-                    f"  ├ *Regime*     : {reg_icon} `{qm['regime']}` | TS `{qm['trend_strength']:.2f}` | RVOL `{qm['rvol_text']}`\n"
-                    f"  ├ *EMA {qm['ema_fast_p']}/{qm['ema_slow_p']}*  : `{qm['ema_fast']:.{digits}f}` / `{qm['ema_slow']:.{digits}f}` | RSI `{qm['rsi']:.1f}` | ATR `{qm['atr']:.{digits}f}`\n"
-                    f"  └ *AI Filter*  : `{ai_status_str}`"
+                    f"• `{s}`: {arrow} *Kandidat {sig_dir}* | {score_icon} *Skor*: {req_line}\n"
+                    f"  ├ *Rincian*    : {sc['checks_line']}\n"
+                    f"  ├ *Indikator*  : {reg_icon} `{qm['regime']}` · EMA `{qm['ema_fast']:.{digits}f}`/`{qm['ema_slow']:.{digits}f}` · RVOL `{qm['rvol_text']}`\n"
+                    f"  ├ *AI Filter*  : `{ai_note}`\n"
+                    f"  └ *Keputusan*  : {status_text}"
                 )
             else:
                 reason = setup.get("reason", "Menunggu setup Quant Trend")
+                side_label = sc["side_hint"]
+                if eff_blocker:
+                    reason = f"{eff_blocker} (Teknis: {reason})"
                 pair_blocks.append(
-                    f"• `{s}`: ⏳ *STANDBY*\n"
-                    f"  ├ *Regime*     : {reg_icon} `{qm['regime']}` | TS `{qm['trend_strength']:.2f}` | RVOL `{qm['rvol_text']}`\n"
-                    f"  ├ *EMA {qm['ema_fast_p']}/{qm['ema_slow_p']}*  : `{qm['ema_fast']:.{digits}f}` / `{qm['ema_slow']:.{digits}f}` | RSI `{qm['rsi']:.1f}` | ATR `{qm['atr']:.{digits}f}`\n"
-                    f"  ├ *AI Filter*  : `{ai_status_str}`\n"
-                    f"  └ *Keterangan* : `{reason}`"
+                    f"• `{s}`: ⏳ *STANDBY ({side_label})* | {score_icon} *Skor*: {req_line}\n"
+                    f"  ├ *Rincian*    : {sc['checks_line']}\n"
+                    f"  ├ *Indikator*  : {reg_icon} `{qm['regime']}` · EMA `{qm['ema_fast']:.{digits}f}`/`{qm['ema_slow']:.{digits}f}` · RVOL `{qm['rvol_text']}`\n"
+                    f"  ├ *AI Filter*  : `{ai_note}`\n"
+                    f"  └ *Kenapa Hold*: `{reason}`"
                 )
             continue
 
