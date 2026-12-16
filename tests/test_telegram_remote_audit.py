@@ -295,5 +295,68 @@ class TestTelegramRemoteAudit(unittest.TestCase):
 
         print(" [PASS] Markdown syntax verification passed across all standard message cards.")
 
+    def test_10_card_color_conventions(self):
+        """Verifies green=profit, red=loss, blue=BUY, and yellow=SELL color rules."""
+        from sal_trade.telegram_bot import handle_positions_command
+
+        mock_bot = MagicMock()
+        mock_positions = [
+            {
+                "ticket": 4932296793,
+                "symbol": "BTCUSDc",
+                "direction": "SELL",
+                "volume": 0.02,
+                "price_open": 43540.31,
+                "price_current": 43536.79,
+                "sl": 43983.91,
+                "tp": 42655.96,
+                "profit": 0.07,
+                "swap": 0.0,
+            },
+            {
+                "ticket": 4932296913,
+                "symbol": "USOILc",
+                "direction": "BUY",
+                "volume": 0.01,
+                "price_open": 77.637,
+                "price_current": 77.549,
+                "sl": 77.194,
+                "tp": 78.435,
+                "profit": -0.88,
+                "swap": 0.0,
+            },
+        ]
+        with patch("sal_trade.telegram_bot.get_open_positions", return_value=mock_positions), \
+             patch("sal_trade.telegram_bot.load_config", return_value={"max_open_trades": 4}):
+            handle_positions_command(mock_bot)
+
+        sent_texts = [call.args[0] for call in mock_bot.send_message.call_args_list]
+        self.assertEqual(len(sent_texts), 3)
+        self.assertIn("• *Total Floating*: 🔴 `-0.81 USC`", sent_texts[0])
+        # Profitable SELL trade: green PnL icon, yellow SELL icon
+        self.assertIn("🟢 *POSISI AKTIF #4932296793*", sent_texts[1])
+        self.assertIn("`BTCUSDc` (🟡 SELL)", sent_texts[1])
+        self.assertIn("*🟢 +0.07 USC", sent_texts[1])
+        # Losing BUY trade: red PnL icon, blue BUY icon
+        self.assertIn("🔴 *POSISI AKTIF #4932296913*", sent_texts[2])
+        self.assertIn("`USOILc` (🔵 BUY)", sent_texts[2])
+        self.assertIn("*🔴 -0.88 USC", sent_texts[2])
+
+        # Executed trade card direction colors (quant_trend & standard)
+        buy_card = format_executed_trade_card(
+            {"symbol": "USOILc", "direction": "BUY", "strategy_mode": "quant_trend", "setup_name": "Quant Trend", "confluence_score_pct": 80.0, "stop_price": 77.194, "target_price": 78.435, "risk_reward_ratio": 1.8},
+            {"ticket": 101, "price": 77.637},
+            {"risk_usc": 4.43, "risk_idr": 73095, "remaining_budget_usc": 56.0, "profit_buffer_usc": 0.0},
+            0.01,
+        )
+        sell_card = format_executed_trade_card(
+            {"symbol": "BTCUSDc", "direction": "SELL", "strategy_mode": "quant_trend", "setup_name": "Quant Trend", "confluence_score_pct": 80.0, "stop_price": 43983.91, "target_price": 42655.96, "risk_reward_ratio": 2.0},
+            {"ticket": 102, "price": 43540.31},
+            {"risk_usc": 8.87, "risk_idr": 146355, "remaining_budget_usc": 47.0, "profit_buffer_usc": 0.0},
+            0.02,
+        )
+        self.assertIn("🔵 *BUY/LONG*", buy_card)
+        self.assertIn("🟡 *SELL/SHORT*", sell_card)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

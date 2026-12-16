@@ -329,7 +329,7 @@ def format_executed_trade_card(setup: dict, exec_result: dict, risk_info: dict, 
     """Formats full-auto trade execution card."""
     sym = setup["symbol"]
     direction = setup["direction"]
-    arrow = "🟢" if direction == "BUY" else "🔴"
+    arrow = "🔵" if direction == "BUY" else "🟡"
     ticket = exec_result.get("ticket", "N/A")
     lot = exec_result.get("volume", lot)
     actual_rr = exec_result.get("risk_reward_ratio", setup.get("risk_reward_ratio"))
@@ -647,16 +647,17 @@ def handle_positions_command(bot: TelegramBot):
 
     # 2. Individual Cards
     for p in positions:
-        direction_icon = "🟢" if p["direction"] == "BUY" else "🔴"
         pnl_usc = p["profit"]
+        pnl_icon = "🟢" if pnl_usc >= 0 else "🔴"
+        direction_icon = "🔵" if p["direction"] == "BUY" else "🟡"
         pnl_idr = int(pnl_usc * rate)
-        pnl_str = f"+{pnl_usc:.2f} USC (+Rp {pnl_idr:,})" if pnl_usc >= 0 else f"{pnl_usc:.2f} USC (-Rp {abs(pnl_idr):,})"
+        pnl_str = f"{pnl_icon} +{pnl_usc:.2f} USC (+Rp {pnl_idr:,})" if pnl_usc >= 0 else f"{pnl_icon} {pnl_usc:.2f} USC (-Rp {abs(pnl_idr):,})"
 
         card = (
             f"{SEPARATOR}\n"
-            f"{direction_icon} *POSISI AKTIF #{p['ticket']}*\n"
+            f"{pnl_icon} *POSISI AKTIF #{p['ticket']}*\n"
             f"{SEPARATOR}\n"
-            f"• *Simbol*     : `{p['symbol']}` ({p['direction']})\n"
+            f"• *Simbol*     : `{p['symbol']}` ({direction_icon} {p['direction']})\n"
             f"• *Volume*     : `{p['volume']} Lot`\n"
             f"• *Harga Buka* : `{p['price_open']:.5f}`\n"
             f"• *Harga Live* : `{p['price_current']:.5f}`\n"
@@ -859,7 +860,7 @@ def handle_matrix_command(bot: TelegramBot):
             dc_hi, dc_lo = setup.get("dc_high"), setup.get("dc_low")
             c = setup.get("close", setup.get("entry_price", 0.0))
             if setup.get("has_setup"):
-                icon = "🟢" if setup["direction"] == "BUY" else "🔴"
+                icon = "🔵" if setup["direction"] == "BUY" else "🟡"
                 matrix_lines.append(f"• `{s:<8}` : {icon} *{setup['direction']} BREAKOUT!* (D1 `{d1_bias}`)")
             else:
                 icon = "🟢" if d1_bias == "BULLISH" else ("🔴" if d1_bias == "BEARISH" else "🟡")
@@ -976,10 +977,10 @@ def handle_matrix_command(bot: TelegramBot):
             matrix_lines.append(f"• `{s:<8}` : ⚠️ *WAIT* (Data TF tidak lengkap: {missing})")
         elif res_buy.get("passes_threshold", score_buy >= thresh):
             aligned_str = ", ".join(res_buy["aligned_tfs"][:3])
-            matrix_lines.append(f"• `{s:<8}` : 🟢 *BUY  {score_buy:.0f}%* ({aligned_str})")
+            matrix_lines.append(f"• `{s:<8}` : 🔵 *BUY  {score_buy:.0f}%* ({aligned_str})")
         elif res_sell.get("passes_threshold", score_sell >= thresh):
             aligned_str = ", ".join(res_sell["aligned_tfs"][:3])
-            matrix_lines.append(f"• `{s:<8}` : 🔴 *SELL {score_sell:.0f}%* ({aligned_str})")
+            matrix_lines.append(f"• `{s:<8}` : 🟡 *SELL {score_sell:.0f}%* ({aligned_str})")
         else:
             best_score = max(score_buy, score_sell)
             best_dir = "Buy" if score_buy >= score_sell else "Sell"

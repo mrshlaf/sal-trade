@@ -1314,7 +1314,7 @@ def handle_scan_command(bot: TelegramBot):
             if setup.get("has_setup"):
                 active_signals_count += 1
                 sig_dir = setup["direction"]
-                arrow = "🟢" if sig_dir == "BUY" else "🔴"
+                arrow = "🔵" if sig_dir == "BUY" else "🟡"
                 block = (
                     f"• `{s:<8}` {arrow} *SINYAL {sig_dir}* ({setup.get('setup_name')})\n"
                     f"  ├ 🌍 *Regime D1* : {d1_icon} `{d1_bias}` | *TF*: `{tf.upper()}`\n"
@@ -1341,7 +1341,7 @@ def handle_scan_command(bot: TelegramBot):
             if setup.get("has_setup"):
                 active_signals_count += 1
                 sig_dir = setup["direction"]
-                arrow = "🟢" if sig_dir == "BUY" else "🔴"
+                arrow = "🔵" if sig_dir == "BUY" else "🟡"
                 block = (
                     f"• `{s:<8}` {arrow} *SINYAL {sig_dir}* ({setup.get('setup_name', 'Quant Trend')})\n"
                     f"  ├ 🧭 *Regime*     : {reg_icon} `{qm['regime']}` · *Trend Strength*: `{qm['trend_strength']:.2f}` · *RVOL*: `{qm['rvol_text']}`\n"
@@ -1427,7 +1427,7 @@ def handle_scan_command(bot: TelegramBot):
         if setup.get("has_setup"):
             active_signals_count += 1
             sig_dir = setup["direction"]
-            arrow = "🟢" if sig_dir == "BUY" else "🔴"
+            arrow = "🔵" if sig_dir == "BUY" else "🟡"
             block = (
                 f"• `{s:<8}` {arrow} *SINYAL {sig_dir}* ({setup.get('setup_name')})\n"
                 f"  ├ 🎯 *Keyakinan*: `{score_pct if (score_pct := setup.get('confluence_score_pct')) else best_score:.0f}%` | {thresh_badge}\n"
@@ -1683,7 +1683,7 @@ def handle_check_buy_command(bot: TelegramBot):
             d1_icon = "🟢" if d1_bias == "BULLISH" else ("🔴" if d1_bias == "BEARISH" else "🟡")
             if setup.get("has_setup"):
                 sig_dir = setup.get("direction")
-                arrow = "🟢" if sig_dir == "BUY" else "🔴"
+                arrow = "🔵" if sig_dir == "BUY" else "🟡"
                 pair_blocks.append(
                     f"• `{s}`: {arrow} *Kandidat teknikal {sig_dir}* 🚀\n"
                     f"  ├ *Setup*      : `{setup.get('setup_name')}`\n"
@@ -1708,7 +1708,7 @@ def handle_check_buy_command(bot: TelegramBot):
             reg_icon = "🟢" if qm["regime"] == "TRENDING" else "🟡"
             if setup.get("has_setup"):
                 sig_dir = setup.get("direction")
-                arrow = "🟢" if sig_dir == "BUY" else "🔴"
+                arrow = "🔵" if sig_dir == "BUY" else "🟡"
                 pair_blocks.append(
                     f"• `{s}`: {arrow} *Kandidat teknikal {sig_dir}* 🚀\n"
                     f"  ├ *Regime*     : {reg_icon} `{qm['regime']}` | TS `{qm['trend_strength']:.2f}` | RVOL `{qm['rvol_text']}`\n"
@@ -1745,7 +1745,7 @@ def handle_check_buy_command(bot: TelegramBot):
 
         if setup.get("has_setup"):
             sig_dir = setup.get("direction")
-            arrow = "🟢" if sig_dir == "BUY" else "🔴"
+            arrow = "🔵" if sig_dir == "BUY" else "🟡"
             score = score_buy if sig_dir == "BUY" else score_sell
             pair_blocks.append(
                 f"• `{s}`: {arrow} *Kandidat teknikal {sig_dir}* 🚀\n"
@@ -1756,7 +1756,7 @@ def handle_check_buy_command(bot: TelegramBot):
             )
         else:
             reason = setup.get("reason", "Menunggu formasi konfluensi pantulan")
-            dom_dir = "🟢 Cenderung BUY" if score_buy > score_sell else ("🔴 Cenderung SELL" if score_sell > score_buy else "⚪ Netral")
+            dom_dir = "🔵 Cenderung BUY" if score_buy > score_sell else ("🟡 Cenderung SELL" if score_sell > score_buy else "⚪ Netral")
             pair_blocks.append(
                 f"• `{s}`: ⏳ *STANDBY*\n"
                 f"  ├ *Harga / RSI*: `{c}` | RSI `{rsi:.1f}`\n"
