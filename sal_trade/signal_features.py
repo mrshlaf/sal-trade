@@ -402,4 +402,26 @@ def shadow_outcome(item: Dict[str, Any], bars: Optional[pd.DataFrame], horizon_m
             "first_hit_cp": hit_cp, "outcome_r_cp": round(outcome_cp, 3), "entry_quote": round(entry, 6)}
 
 
+def get_entry_feature_by_ticket(ticket: int, features_path: Optional[str] = None) -> Dict[str, Any]:
+    """Returns the latest signal_features.csv row recorded for `ticket`, or {} if missing."""
+    path = features_path or FEATURES_PATH
+    try:
+        target = str(int(ticket))
+    except (TypeError, ValueError):
+        return {}
+    if not path or not os.path.exists(path):
+        return {}
+    try:
+        with _LOCK:
+            with open(path, "r", newline="", encoding="utf-8") as source:
+                rows = list(csv.DictReader(source))
+    except (OSError, csv.Error):
+        return {}
+    matched = {}
+    for row in rows:
+        if str(row.get("ticket") or "").strip() == target:
+            matched = dict(row)
+    return matched
+
+
 RECORDER = SignalRecorder()

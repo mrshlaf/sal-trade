@@ -125,3 +125,48 @@ export function summarize(exits) {
     points,
   };
 }
+
+export function parseActivePositions(text) {
+  if (!text || !text.trim()) return [];
+  const latestByTicket = new Map();
+  const closedTickets = new Set();
+  let columns;
+
+  readCsv(text, (row) => {
+    if (!columns) {
+      columns = new Map(row.map((column, index) => [column.trim().toLowerCase(), index]));
+      return;
+    }
+    if (!columns.has('event_type') || !columns.has('ticket') || !columns.has('symbol')) return;
+    const get = (column) => (columns.has(column) ? row[columns.get(column)]?.trim() : '');
+    const ticket = get('ticket');
+    const eventType = get('event_type')?.toUpperCase() || '';
+    if (!ticket) return;
+    if (eventType === 'EXIT') {
+      closedTickets.add(ticket);
+      latestByTicket.delete(ticket);
+      return;
+    }
+    if (closedTickets.has(ticket)) return;
+    const date = Date.parse(get('timestamp'));
+    const profit = numeric(get('profit_usc')) ?? 0;
+    const symbol = get('symbol');
+    if (!symbol || !Number.isFinite(date)) return;
+    latestByTicket.set(ticket, {
+      ticket,
+      symbol,
+      direction: get('direction')?.toUpperCase() || '',
+      volume: numeric(get('volume')),
+      entryPrice: numeric(get('entry_price')),
+      price: numeric(get('price')),
+      sl: numeric(get('sl_level')),
+      tp: numeric(get('tp_level')),
+      profit,
+      rMultiple: numeric(get('r_multiple')),
+      elapsedMinutes: numeric(get('elapsed_minutes')),
+      date,
+    });
+  });
+
+  return [...latestByTicket.values()].sort((a, b) => b.date - a.date);
+}

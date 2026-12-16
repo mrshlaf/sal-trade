@@ -62,6 +62,7 @@ POSITION_MEMORY: Dict[int, Dict[str, Any]] = {}
 # Non-risk execution failures: symbol -> (timestamp, error, last_notified_ts)
 LAST_FAILED: Dict[str, Tuple[float, str, float]] = {}
 LOCKDOWN_NOTICE = {"ts": 0.0}
+_POSITION_AI_REVIEW_TS: Dict[int, float] = {}
 
 FAILED_ORDER_BACKOFF_SEC = 300
 FAILED_ORDER_RENOTIFY_SEC = 1800
@@ -1804,6 +1805,367 @@ def handle_check_buy_command(bot: TelegramBot):
         bot.send_message(part, reply_markup=bot.get_main_keyboard())
 
 
+def _safe_tg_text(value: Any) -> str:
+    return str(value or "").replace("`", "'").replace("*", "").replace("_", " ").strip()
+
+
+def _position_open_minutes(position: Dict[str, Any], now_ts: float) -> float:
+    open_time = position.get("open_time")
+    if not open_time:
+        return 0.0
+    try:
+        opened = float(open_time)
+    except (TypeError, ValueError):
+        return 0.0
+    return max(0.0, (float(now_ts) - opened) / 60.0)
+
+
+def _compute_position_r_and_risk(position: Dict[str, Any]) -> Tuple[float, float]:
+    ticket = int(position.get("ticket") or 0)
+    open_px = float(position.get("price_open") or 0.0)
+    cur_px = float(position.get("price_current") or open_px)
+    sl_px = float(position.get("sl") or 0.0)
+    direction = str(position.get("direction") or "").upper()
+    initial_risk = 0.0
+    if ticket:
+        tracking = get_position_tracking(ticket) or {}
+        initial_risk = float(tracking.get("initial_risk") or 0.0)
+        if initial_risk <= 0:
+            csv_risk = get_initial_risk_from_csv(ticket)
+            if csv_risk and csv_risk > 0:
+                initial_risk = float(csv_risk)
+    if initial_risk <= 0 and open_px > 0 and sl_px > 0:
+        initial_risk = abs(open_px - sl_px)
+    if initial_risk <= 0 or open_px <= 0:
+        return 0.0, 0.0
+    diff = (cur_px - open_px) if direction == "BUY" else (open_px - cur_px)
+    return diff / initial_risk, initial_risk
+
+
+def evaluate_open_position_with_ai(
+    position: Dict[str, Any],
+    cfg: dict,
+    *,
+    now_ts: Optional[float] = None,
+    ai_reviewer=None,
+) -> Dict[str, Any]:
+    """Compares entry baseline features against fresh closed 15m/1h indicators and queries AI."""
+    from sal_trade.ai_filter import evaluate_position_review
+    from sal_trade.ft_strategy import QuantTrendStrategy
+    from sal_trade.signal_features import get_entry_feature_by_ticket
+
+    now_val = float(now_ts if now_ts is not None else time.time())
+    ticket = int(position.get("ticket") or 0)
+    symbol = str(position.get("symbol") or "")
+    direction = str(position.get("direction") or "").upper()
+    open_px = float(position.get("price_open") or 0.0)
+    cur_px = float(position.get("price_current") or open_px)
+    pnl_usc = float(position.get("profit") or 0.0) + float(position.get("swap") or 0.0)
+    current_r, initial_risk = _compute_position_r_and_risk(position)
+    open_min = _position_open_minutes(position, now_val)
+
+    entry_row = get_entry_feature_by_ticket(ticket) if ticket else {}
+    entry_snap = {
+        "candle_time": entry_row.get("candle_time") or "",
+        "rsi": entry_row.get("rsi") or "",
+        "adx": entry_row.get("adx") or "",
+        "rvol": entry_row.get("rvol") or "",
+        "htf_bias": entry_row.get("htf_bias") or "",
+        "setup_name": entry_row.get("setup_name") or "",
+    } if entry_row else {}
+
+    digits = 2
+    current_snap: Dict[str, Any] = {
+        "regime": "UNKNOWN",
+        "trend_strength": None,
+        "ema_fast": None,
+        "ema_slow": None,
+        "rsi": None,
+        "adx": None,
+        "rvol": None,
+        "htf_bias": "UNAVAILABLE",
+        "close": cur_px,
+    }
+    try:
+        quote = get_current_quote(symbol)
+        if isinstance(quote, dict) and quote.get("digits"):
+            digits = int(quote["digits"])
+    except Exception:
+        pass
+
+    tech_aligned = True
+    try:
+        mtf = get_multi_timeframe_ohlcv(symbol, timeframes=["15m", "1h", "5m"], closed_only=True)
+        df_15m = mtf.get("15m") if isinstance(mtf, dict) else None
+        if isinstance(df_15m, pd.DataFrame) and len(df_15m) >= 55:
+            strat = QuantTrendStrategy(config=cfg)
+            ind = strat.populate_indicators(df_15m, {"pair": symbol, "multi_tf_dfs": mtf})
+            last = ind.iloc[-1]
+            ema_f = float(last["ema_fast"])
+            ema_s = float(last["ema_slow"])
+            close_15m = float(last["close"])
+            htf_bias = str(ind.attrs.get("htf_bias") or last.get("htf_bias") or "UNAVAILABLE")
+            current_snap = {
+                "regime": str(last.get("regime", "SIDEWAYS")),
+                "trend_strength": round(float(last.get("trend_strength", 0.0)), 2),
+                "ema_fast": round(ema_f, digits),
+                "ema_slow": round(ema_s, digits),
+                "rsi": round(float(last.get("rsi", 50.0)), 1),
+                "adx": round(float(last.get("adx", 20.0)), 1),
+                "rvol": round(float(last["rvol"]), 2) if pd.notna(last.get("rvol")) else None,
+                "htf_bias": htf_bias,
+                "close": round(close_15m, digits),
+            }
+            if direction == "BUY":
+                tech_aligned = (ema_f > ema_s) and (close_15m >= ema_f or htf_bias == "BULLISH") and (htf_bias != "BEARISH")
+            elif direction == "SELL":
+                tech_aligned = (ema_f < ema_s) and (close_15m <= ema_f or htf_bias == "BEARISH") and (htf_bias != "BULLISH")
+    except Exception:
+        pass
+
+    review_ctx = {
+        "ticket": ticket,
+        "symbol": symbol,
+        "direction": direction,
+        "open_minutes": round(open_min, 1),
+        "entry_price": open_px,
+        "current_price": cur_px,
+        "sl": float(position.get("sl") or 0.0),
+        "tp": float(position.get("tp") or 0.0),
+        "pnl_usc": round(pnl_usc, 2),
+        "current_r": round(current_r, 2),
+        "technical_aligned": tech_aligned,
+        "entry_baseline": entry_snap or "not_recorded",
+        "current_indicators": current_snap,
+    }
+    reviewer = ai_reviewer or evaluate_position_review
+    ai_res = reviewer(review_ctx, cfg)
+    return {
+        "ticket": ticket,
+        "symbol": symbol,
+        "direction": direction,
+        "digits": digits,
+        "pnl_usc": pnl_usc,
+        "current_r": current_r,
+        "initial_risk": initial_risk,
+        "open_minutes": open_min,
+        "technical_aligned": tech_aligned,
+        "entry_baseline": entry_snap,
+        "current_indicators": current_snap,
+        "ai": ai_res,
+    }
+
+
+def format_ai_position_review_card(
+    position: Dict[str, Any],
+    review: Dict[str, Any],
+    *,
+    rate: float = 165.0,
+    title_prefix: Optional[str] = None,
+    auto_bep_note: Optional[str] = None,
+) -> str:
+    """Formats Telegram AI review card obeying green/red PnL and blue/yellow side colors."""
+    ticket = int(review.get("ticket") or position.get("ticket") or 0)
+    symbol = str(review.get("symbol") or position.get("symbol") or "")
+    direction = str(review.get("direction") or position.get("direction") or "").upper()
+    pnl_usc = float(review.get("pnl_usc", 0.0))
+    current_r = float(review.get("current_r", 0.0))
+    open_min = float(review.get("open_minutes", 0.0))
+    pnl_icon = "🟢" if pnl_usc >= 0 else "🔴"
+    dir_icon = "🔵" if direction == "BUY" else "🟡"
+    pnl_idr = int(pnl_usc * rate)
+    pnl_str = (
+        f"{pnl_icon} +{pnl_usc:.2f} USC (+Rp {pnl_idr:,})"
+        if pnl_usc >= 0 else
+        f"{pnl_icon} {pnl_usc:.2f} USC (-Rp {abs(pnl_idr):,})"
+    )
+
+    ai = review.get("ai") or {}
+    action = str(ai.get("action") or "HOLD").upper()
+    aligned = bool(ai.get("aligned", review.get("technical_aligned", True)))
+    conf = ai.get("confidence")
+    conf_str = f"{float(conf):.0f}%" if conf is not None else "Offline"
+    if action == "EXIT_NOW" or not aligned:
+        verdict_badge = "🔴 *BERUBAH ARAH (EXIT NOW)*"
+    elif action == "MOVE_BEP":
+        verdict_badge = "🟡 *PERKETAT BEP (MOVE BEP)*"
+    else:
+        verdict_badge = "🟢 *SEARAH (HOLD)*"
+
+    entry_b = review.get("entry_baseline") or {}
+    if entry_b:
+        entry_line = (
+            f"RSI `{entry_b.get('rsi') or '-'}`, ADX `{entry_b.get('adx') or '-'}`, "
+            f"RVOL `{entry_b.get('rvol') or '-'}`, HTF `{_safe_tg_text(entry_b.get('htf_bias') or '-')}`"
+        )
+    else:
+        entry_line = "Baseline CSV tidak tercatat (trade lama/manual)"
+
+    cur = review.get("current_indicators") or {}
+    cur_rvol = f"{cur['rvol']:.2f}x" if cur.get("rvol") is not None else "-"
+    cur_ts = f"{cur['trend_strength']:.2f}" if cur.get("trend_strength") is not None else "-"
+    cur_line = (
+        f"`{_safe_tg_text(cur.get('regime', 'UNKNOWN'))}` · TS `{cur_ts}` · "
+        f"RSI `{cur.get('rsi') if cur.get('rsi') is not None else '-'}` · "
+        f"ADX `{cur.get('adx') if cur.get('adx') is not None else '-'}` · "
+        f"RVOL `{cur_rvol}` · HTF `{_safe_tg_text(cur.get('htf_bias', 'UNAVAILABLE'))}`"
+    )
+    changed_text = _safe_tg_text(ai.get("changed") or "-")
+    reason_text = _safe_tg_text(ai.get("reason") or "-")
+    header = title_prefix or f"🧠 *CEK POSISI AI #{ticket}*"
+    extra = f"\n• *Aksi Auto*  : {_safe_tg_text(auto_bep_note)}" if auto_bep_note else ""
+
+    return (
+        f"{SEPARATOR}\n"
+        f"{header}\n"
+        f"{SEPARATOR}\n"
+        f"• *Simbol*     : `{symbol}` ({dir_icon} {direction}) · `{position.get('volume', 0)} Lot`\n"
+        f"• *Floating*   : *{pnl_str}* (`{current_r:+.2f}R` · `{int(open_min)}m`)\n"
+        f"• *Saat Entry* : {entry_line}\n"
+        f"• *Sekarang*   : {cur_line}\n"
+        f"• *Perubahan*  : {changed_text}\n"
+        f"• *Vonis AI*   : {verdict_badge} (`{conf_str}`) — {reason_text}{extra}\n"
+        f"{SEPARATOR}"
+    )
+
+
+def handle_ai_positions_command(bot: TelegramBot, *, ai_reviewer=None):
+    """On-demand Telegram handler: checks all open positions with AI against entry baseline."""
+    cfg = load_config()
+    try:
+        positions = get_open_positions(magics=bot_magics(cfg))
+    except MT5DataError as err:
+        bot.send_message(
+            f"⚠️ *MT5 belum terbaca untuk cek posisi AI*: `{_safe_tg_text(err)}`",
+            reply_markup=bot.get_main_keyboard(),
+        )
+        return
+    if not positions:
+        bot.send_message(
+            "ℹ️ *Tidak ada posisi terbuka saat ini untuk dievaluasi AI.*",
+            reply_markup=bot.get_main_keyboard(),
+        )
+        return
+
+    bot.send_message(
+        f"🧠 *Mengevaluasi {len(positions)} posisi terbuka dengan AI (15m/1h vs saat entry)...*",
+        reply_markup=bot.get_main_keyboard(),
+    )
+    rate = idr_rate()
+    now_ts = time.time()
+    for p in positions:
+        review = evaluate_open_position_with_ai(p, cfg, now_ts=now_ts, ai_reviewer=ai_reviewer)
+        _POSITION_AI_REVIEW_TS[int(p["ticket"])] = now_ts
+        card = format_ai_position_review_card(p, review, rate=rate)
+        markup = {
+            "inline_keyboard": [
+                [
+                    {"text": "🛡️ Geser BEP", "callback_data": f"bep_{p['ticket']}"},
+                    {"text": "❌ Tutup Posisi", "callback_data": f"close_{p['ticket']}"},
+                ]
+            ]
+        }
+        bot.send_message(card, reply_markup=markup)
+
+
+def review_open_positions_with_ai(
+    bot: TelegramBot,
+    cfg: dict,
+    *,
+    now_ts: Optional[float] = None,
+    ai_reviewer=None,
+) -> int:
+    """Periodic background AI check for open trades; alerts or protects BEP on thesis change."""
+    rev_cfg = (cfg or {}).get("ai_position_review") or {}
+    if not rev_cfg.get("enabled", True):
+        return 0
+    if not (cfg.get("ai_filter") or {}).get("openai", {}).get("enabled", True):
+        return 0
+
+    try:
+        positions = get_open_positions(magics=bot_magics(cfg))
+    except MT5DataError:
+        return 0
+
+    now_val = float(now_ts if now_ts is not None else time.time())
+    active_tickets = {int(p["ticket"]) for p in positions}
+    for old_ticket in list(_POSITION_AI_REVIEW_TS.keys()):
+        if old_ticket not in active_tickets:
+            _POSITION_AI_REVIEW_TS.pop(old_ticket, None)
+    if not positions:
+        return 0
+
+    interval_sec = max(60.0, float(rev_cfg.get("interval_minutes", 30)) * 60.0)
+    min_open_min = max(0.0, float(rev_cfg.get("min_open_minutes", 10)))
+    alert_conf_min = float(rev_cfg.get("alert_confidence_min", 70.0))
+    notify_aligned = bool(rev_cfg.get("notify_when_aligned", False))
+    auto_move_bep = bool(rev_cfg.get("auto_move_bep", True))
+    min_bep_r = float(rev_cfg.get("min_bep_profit_r", 0.4))
+    auto_close = bool(rev_cfg.get("auto_close_on_reversal", False))
+
+    rate = idr_rate()
+    notified = 0
+    for p in positions:
+        ticket = int(p["ticket"])
+        if _position_open_minutes(p, now_val) < min_open_min:
+            continue
+        last_checked = _POSITION_AI_REVIEW_TS.get(ticket, 0.0)
+        if last_checked and (now_val - last_checked) < interval_sec:
+            continue
+
+        _POSITION_AI_REVIEW_TS[ticket] = now_val
+        review = evaluate_open_position_with_ai(p, cfg, now_ts=now_val, ai_reviewer=ai_reviewer)
+        ai = review.get("ai") or {}
+        if ai.get("status") != "ok":
+            continue
+
+        action = str(ai.get("action") or "HOLD").upper()
+        aligned = bool(ai.get("aligned", True))
+        conf = float(ai.get("confidence") or 0.0)
+        current_r = float(review.get("current_r") or 0.0)
+
+        auto_note = None
+        if auto_close and action == "EXIT_NOW" and not aligned and conf >= alert_conf_min:
+            res_close = close_position_by_ticket(ticket, comment="AI-PosReview")
+            if res_close.get("success"):
+                auto_note = f"Posisi ditutup otomatis oleh AI Review di {res_close.get('price')}"
+        elif auto_move_bep and action in ("MOVE_BEP", "EXIT_NOW") and current_r >= min_bep_r:
+            res_bep = modify_position_bep(ticket)
+            if res_bep.get("success"):
+                auto_note = f"SL otomatis digeser ke BEP ({res_bep.get('new_sl')})"
+
+        should_notify = (
+            notify_aligned
+            or bool(auto_note)
+            or action == "MOVE_BEP"
+            or action == "EXIT_NOW"
+            or (not aligned and conf >= alert_conf_min)
+        )
+        if not should_notify:
+            continue
+
+        prefix = (
+            f"🚨 *PERINGATAN POSISI AI #{ticket}*"
+            if (action == "EXIT_NOW" or not aligned) else
+            f"🛡️ *UPDATE POSISI AI #{ticket}*"
+        )
+        card = format_ai_position_review_card(
+            p, review, rate=rate, title_prefix=prefix, auto_bep_note=auto_note
+        )
+        markup = {
+            "inline_keyboard": [
+                [
+                    {"text": "🛡️ Geser BEP", "callback_data": f"bep_{ticket}"},
+                    {"text": "❌ Tutup Posisi", "callback_data": f"close_{ticket}"},
+                ]
+            ]
+        }
+        bot.send_message(card, reply_markup=markup)
+        notified += 1
+
+    return notified
+
+
 def _run_engine_daemon():
     """Main continuous daemon loop."""
     setup_global_exception_handler()
@@ -1962,6 +2324,12 @@ def _run_engine_daemon():
                 except Exception as report_err:
                     report("engine.daily_report", report_err)
 
+            # 2c. Periodic AI in-trade position health review.
+            try:
+                review_open_positions_with_ai(bot, cfg, now_ts=cur_time)
+            except Exception as ai_pos_err:
+                report("engine.ai_position_review", ai_pos_err)
+
             # 3. Periodic market scan (default 30s)
             scan_interval = int(cfg.get("scan_interval_sec", 30))
             if cur_time - last_scan_time >= scan_interval:
@@ -2034,6 +2402,7 @@ def dispatch_command(bot: TelegramBot, clean: str, max_loss: float = 100.0):
             f"`/matrix`      : Tampilkan Matriks Regime D1 & Donchian (atau Konfluensi Multi-TF)\n"
             f"`/recap`       : Rekapitulasi performa & profit factor hari ini\n"
             f"`/positions`   : Cek posisi terbuka & tombol BEP/Close\n"
+            f"`/cek_ai`      : 🧠 Evaluasi AI posisi terbuka vs kondisi entry\n"
             f"`/audit`       : Unduh dan ringkas rekaman telemetri CSV\n"
             f"`/error`       : Cek log error & unduh error.log jika ada masalah\n"
             f"`/clear_error` : Bersihkan dan reset berkas error.log\n"
@@ -2048,6 +2417,8 @@ def dispatch_command(bot: TelegramBot, clean: str, max_loss: float = 100.0):
         handle_status_command(bot)
     elif clean == "positions":
         handle_positions_command(bot)
+    elif clean == "ai_positions":
+        handle_ai_positions_command(bot)
     elif clean == "matrix":
         handle_matrix_command(bot)
     elif clean == "recap":
@@ -2116,11 +2487,15 @@ def normalize_command(text):
         "bersih log": "clear_error", "bersihkan error": "clear_error",
         "📑 laporan hari ini": "report", "laporan hari ini": "report", "laporan": "report",
         "report": "report", "daily": "report",
+        "🧠 cek posisi ai": "ai_positions", "cek posisi ai": "ai_positions",
+        "cek_ai": "ai_positions", "cek ai": "ai_positions",
+        "ai_posisi": "ai_positions", "ai posisi": "ai_positions",
+        "ai_positions": "ai_positions", "ai": "ai_positions",
     }
     if value.startswith("/"):
         value = value[1:].split("@", 1)[0]
     value = aliases.get(value, value)
-    valid = {"help", "status", "scan", "positions", "matrix", "recap", "audit",
+    valid = {"help", "status", "scan", "positions", "ai_positions", "matrix", "recap", "audit",
              "reset", "error", "clear_error", "resume", "stop", "close_all", "check", "report"}
     return value if value in valid else "unknown"
 

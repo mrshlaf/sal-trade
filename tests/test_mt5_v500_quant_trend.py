@@ -1083,6 +1083,155 @@ class LineByLineAuditFixTests(unittest.TestCase):
         finally:
             worker.pool.shutdown(wait=True)
 
+    def test_reject_quality_c_blocks_entry_when_enabled(self):
+        ai_filter.reset_daily_call_budget()
+        try:
+            cfg = _quant_cfg()
+            cfg["ai_filter"]["openai"]["reject_quality_c"] = True
+            cfg["ai_filter"]["openai"]["min_confidence"] = 70.0
+            res = ai_filter.evaluate_ai_filter(
+                {"symbol": "BTCUSDc", "direction": "BUY"},
+                cfg,
+                requester=lambda *_: {
+                    "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({
+                        "approve": True, "confidence": 80.0, "quality": "C",
+                        "risk_pct": 1.0, "sl_atr_mult": 2.0, "tp_rr": 2.0, "reason": "Marginal setup",
+                    })}}]
+                },
+            )
+            self.assertFalse(res["approved"])
+            self.assertEqual(res["reason_code"], "AI_QUALITY_C_REJECTED")
+        finally:
+            ai_filter.reset_daily_call_budget()
+
+    def test_daily_cost_idr_cap_stops_calls_after_500_idr(self):
+        ai_filter.reset_daily_call_budget()
+        try:
+            cfg = _quant_cfg()
+            cfg["ai_filter"]["openai"]["max_daily_calls"] = 500
+            cfg["ai_filter"]["openai"]["max_daily_cost_idr"] = 500.0
+            calls = []
+
+            def fake_req(url, payload, headers, timeout):
+                calls.append(1)
+                return {
+                    "usage": {"prompt_tokens": 500, "completion_tokens": 100, "total_tokens": 600, "cost_idr": 500.5},
+                    "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({
+                        "approve": True, "confidence": 82.0, "quality": "A",
+                        "risk_pct": 1.5, "sl_atr_mult": 2.0, "tp_rr": 2.0, "reason": "Strong trend",
+                    })}}],
+                }
+
+            r1 = ai_filter.evaluate_ai_filter({"symbol": "BTCUSDc", "direction": "BUY", "htf_bias": "BULLISH"}, cfg, requester=fake_req)
+            r2 = ai_filter.evaluate_ai_filter({"symbol": "ETHUSDc", "direction": "SELL", "htf_bias": "BEARISH"}, cfg, requester=fake_req)
+            self.assertTrue(r1["approved"])
+            self.assertFalse(r2["approved"])
+            self.assertEqual(r2["reason_code"], "AI_BUDGET_EXHAUSTED")
+            self.assertIn("Rp 500", r2["reason"])
+            self.assertEqual(len(calls), 1)
+            budget = ai_filter.get_daily_ai_budget_status(cfg, persist=False)
+            self.assertEqual(budget["cost_idr"], 500.5)
+            self.assertEqual(budget["remaining_cost_idr"], 0.0)
+        finally:
+            ai_filter.reset_daily_call_budget()
+
+    def test_evaluate_position_review_and_get_entry_feature_by_ticket(self):
+        from sal_trade.signal_features import get_entry_feature_by_ticket
+        import tempfile, csv
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "signal_features.csv"
+            with p.open("w", newline="", encoding="utf-8") as fh:
+                writer = csv.DictWriter(fh, fieldnames=["ticket", "symbol", "rsi", "adx", "rvol", "htf_bias", "candle_time"])
+                writer.writeheader()
+                writer.writerow({"ticket": "4932296793", "symbol": "BTCUSDc", "rsi": "42.5", "adx": "29.1", "rvol": "1.2", "htf_bias": "BEARISH", "candle_time": "2026-12-16 14:30"})
+            row = get_entry_feature_by_ticket(4932296793, features_path=str(p))
+            self.assertEqual(row["rsi"], "42.5")
+            self.assertEqual(row["htf_bias"], "BEARISH")
+            self.assertEqual(get_entry_feature_by_ticket(999999, features_path=str(p)), {})
+
+        ai_filter.reset_daily_call_budget()
+        try:
+            cfg = _quant_cfg()
+            res = ai_filter.evaluate_position_review(
+                {"ticket": 4932296793, "symbol": "BTCUSDc", "direction": "SELL", "technical_aligned": True},
+                cfg,
+                requester=lambda *_: {
+                    "usage": {"cost_idr": 1.25, "total_tokens": 200},
+                    "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({
+                        "action": "HOLD", "aligned": True, "confidence": 84.0,
+                        "changed": "Harga turun sesuai arah", "reason": "Tren H1 dan M15 masih bearish solid",
+                    })}}],
+                },
+            )
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(res["action"], "HOLD")
+            self.assertTrue(res["aligned"])
+            self.assertEqual(res["confidence"], 84.0)
+        finally:
+            ai_filter.reset_daily_call_budget()
+
+    def test_handle_ai_positions_command_and_periodic_review(self):
+        cfg = _quant_cfg()
+        cfg["ai_position_review"] = {
+            "enabled": True, "interval_minutes": 30, "min_open_minutes": 10,
+            "alert_confidence_min": 70.0, "notify_when_aligned": False,
+            "auto_move_bep": True, "min_bep_profit_r": 0.4, "auto_close_on_reversal": False,
+        }
+        now_ts = 1_700_000_000.0
+        pos_profit = {
+            "ticket": 101, "symbol": "BTCUSDc", "direction": "SELL", "volume": 0.02,
+            "price_open": 43500.0, "price_current": 43250.0, "sl": 44000.0, "tp": 42500.0,
+            "profit": 5.0, "swap": 0.0, "open_time": now_ts - 900.0,
+        }
+        bot = MagicMock()
+        bot.get_main_keyboard.return_value = {"keyboard": []}
+        engine._POSITION_AI_REVIEW_TS.clear()
+
+        with patch.object(engine, "load_config", return_value=cfg), \
+             patch.object(engine, "get_open_positions", return_value=[pos_profit]), \
+             patch.object(engine, "get_current_quote", return_value={"digits": 2}), \
+             patch.object(engine, "get_multi_timeframe_ohlcv", return_value={}), \
+             patch.object(engine, "get_position_tracking", return_value={"initial_risk": 500.0}), \
+             patch("sal_trade.signal_features.get_entry_feature_by_ticket", return_value={"rsi": "41.0", "adx": "28.0", "rvol": "1.1", "htf_bias": "BEARISH"}):
+            # 1. On-demand button command sends summary + position card with inline BEP/Close buttons
+            engine.handle_ai_positions_command(bot, ai_reviewer=lambda ctx, c: {
+                "status": "ok", "action": "HOLD", "aligned": True, "confidence": 85.0,
+                "changed": "Profit berjalan +0.50R", "reason": "Struktur bearish masih utuh",
+            })
+            self.assertEqual(bot.send_message.call_count, 2)
+            card = bot.send_message.call_args_list[1].args[0]
+            markup = bot.send_message.call_args_list[1].kwargs["reply_markup"]
+            self.assertIn("🟡 SELL", card)
+            self.assertIn("🟢 +5.00 USC", card)
+            self.assertIn("SEARAH (HOLD)", card)
+            self.assertEqual(markup["inline_keyboard"][0][0]["callback_data"], "bep_101")
+
+            # 2. Periodic review: aligned HOLD stays silent; MOVE_BEP triggers BEP and sends alert
+            bot.reset_mock()
+            engine._POSITION_AI_REVIEW_TS.clear()
+            sent_hold = engine.review_open_positions_with_ai(
+                bot, cfg, now_ts=now_ts,
+                ai_reviewer=lambda ctx, c: {
+                    "status": "ok", "action": "HOLD", "aligned": True, "confidence": 82.0,
+                    "changed": "Masih aman", "reason": "Tetap hold",
+                },
+            )
+            self.assertEqual(sent_hold, 0)
+            bot.send_message.assert_not_called()
+
+            with patch.object(engine, "modify_position_bep", return_value={"success": True, "new_sl": 43490.0}) as mock_bep:
+                sent_bep = engine.review_open_positions_with_ai(
+                    bot, cfg, now_ts=now_ts + 2000.0,
+                    ai_reviewer=lambda ctx, c: {
+                        "status": "ok", "action": "MOVE_BEP", "aligned": True, "confidence": 78.0,
+                        "changed": "Momentum melambat di area demand", "reason": "Amankan ke BEP",
+                    },
+                )
+                self.assertEqual(sent_bep, 1)
+                mock_bep.assert_called_once_with(101)
+                self.assertIn("SL otomatis digeser ke BEP", bot.send_message.call_args.args[0])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -26,8 +26,16 @@ _SYSTEM_PROMPT = (
     '"risk_pct":num,"sl_atr_mult":num,"tp_rr":num,"reason":concise_under_16_words}'
 )
 
+_POSITION_REVIEW_PROMPT = (
+    "Live MT5 In-Trade Position Reviewer. Compare ENTRY baseline vs CURRENT closed 15m & 1h indicators "
+    "and active R-multiple. Judge whether the original thesis is still intact or broken/exhausted. "
+    "Reply strictly with one JSON object:\n"
+    '{"action":"HOLD"|"MOVE_BEP"|"EXIT_NOW","aligned":bool,"confidence":0-100,'
+    '"changed":concise_Indonesian_under_12_words,"reason":concise_Indonesian_under_16_words}'
+)
+
 _BUDGET_LOCK = threading.Lock()
-_DAILY_CALL_STATE: Dict[str, Any] = {"day": None, "count": 0}
+_DAILY_CALL_STATE: Dict[str, Any] = {"day": None, "count": 0, "cost_idr": 0.0, "total_tokens": 0}
 _MACRO_CACHE: Dict[tuple, tuple[float, Dict[str, Any]]] = {}
 CALL_BUDGET_PATH = Path(__file__).with_name("ai_call_budget.json")
 
@@ -43,34 +51,129 @@ def reset_daily_call_budget(*, clear_file: bool = False) -> None:
     with _BUDGET_LOCK:
         _DAILY_CALL_STATE["day"] = None
         _DAILY_CALL_STATE["count"] = 0
+        _DAILY_CALL_STATE["cost_idr"] = 0.0
+        _DAILY_CALL_STATE["total_tokens"] = 0
         _MACRO_CACHE.clear()
         if clear_file and CALL_BUDGET_PATH.exists():
             CALL_BUDGET_PATH.unlink()
 
 
-def _consume_daily_call_slot(max_daily_calls: int, *, persist=False) -> bool:
-    if max_daily_calls <= 0:
+def _extract_cost_idr(usage: Dict[str, Any]) -> float:
+    if not isinstance(usage, dict):
+        return 0.0
+    cost_idr = _finite_float(usage.get("cost_idr"), None)
+    if cost_idr is not None and cost_idr >= 0:
+        return round(float(cost_idr), 6)
+    cost_milli = _finite_float(usage.get("cost_milli_idr"), None)
+    if cost_milli is not None and cost_milli >= 0:
+        return round(float(cost_milli) / 1000.0, 6)
+    prompt_toks = _finite_float(usage.get("prompt_tokens"), 0.0) or 0.0
+    comp_toks = _finite_float(usage.get("completion_tokens"), 0.0) or 0.0
+    if prompt_toks > 0 or comp_toks > 0:
+        return round(max(0.0, prompt_toks * 0.004 + comp_toks * 0.012), 6)
+    total_toks = _finite_float(usage.get("total_tokens"), 0.0) or 0.0
+    return round(max(0.0, total_toks * 0.006), 6)
+
+
+def _read_budget_state(today: str, *, persist: bool = False) -> Dict[str, Any]:
+    state = _DAILY_CALL_STATE
+    if persist:
+        try:
+            with CALL_BUDGET_PATH.open(encoding="utf-8") as source:
+                state = json.load(source)
+        except FileNotFoundError:
+            state = {}
+    if state.get("day") != today:
+        return {"day": today, "count": 0, "cost_idr": 0.0, "total_tokens": 0}
+    count = state.get("count", 0)
+    if type(count) is not int or count < 0:
+        raise ValueError("Invalid AI call counter")
+    cost_val = _finite_float(state.get("cost_idr", 0.0), 0.0) or 0.0
+    toks_val = int(_finite_float(state.get("total_tokens", 0), 0.0) or 0)
+    return {
+        "day": today,
+        "count": count,
+        "cost_idr": max(0.0, float(cost_val)),
+        "total_tokens": max(0, toks_val),
+    }
+
+
+def _consume_daily_call_slot(
+    max_daily_calls: int,
+    *,
+    persist: bool = False,
+    max_daily_cost_idr: float = 0.0,
+) -> bool:
+    if max_daily_calls <= 0 and max_daily_cost_idr <= 0:
         return True
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     with _BUDGET_LOCK:
-        state = _DAILY_CALL_STATE
-        if persist:
-            try:
-                with CALL_BUDGET_PATH.open(encoding="utf-8") as source:
-                    state = json.load(source)
-            except FileNotFoundError:
-                state = {}
-        count = state.get("count", 0) if state.get("day") == today else 0
-        if type(count) is not int or count < 0:
-            raise ValueError("Invalid AI call counter")
-        if count >= max_daily_calls:
+        state = _read_budget_state(today, persist=persist)
+        if max_daily_calls > 0 and state["count"] >= max_daily_calls:
             return False
-        next_state = {"day": today, "count": count + 1}
+        if max_daily_cost_idr > 0 and state["cost_idr"] >= max_daily_cost_idr:
+            return False
+        next_state = {
+            "day": today,
+            "count": state["count"] + 1,
+            "cost_idr": round(state["cost_idr"], 6),
+            "total_tokens": state["total_tokens"],
+        }
         if persist:
             atomic_json(CALL_BUDGET_PATH, next_state)
         else:
             _DAILY_CALL_STATE.update(next_state)
         return True
+
+
+def _record_ai_usage(usage: Dict[str, Any], *, persist: bool = False) -> None:
+    if not isinstance(usage, dict) or not usage:
+        return
+    cost_delta = _extract_cost_idr(usage)
+    tok_delta = int(_finite_float(usage.get("total_tokens"), 0.0) or 0)
+    if cost_delta <= 0 and tok_delta <= 0:
+        return
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    with _BUDGET_LOCK:
+        try:
+            state = _read_budget_state(today, persist=persist)
+        except (OSError, ValueError, AttributeError):
+            return
+        next_state = {
+            "day": today,
+            "count": state["count"],
+            "cost_idr": round(state["cost_idr"] + cost_delta, 4),
+            "total_tokens": state["total_tokens"] + max(0, tok_delta),
+        }
+        if persist:
+            try:
+                atomic_json(CALL_BUDGET_PATH, next_state)
+            except OSError:
+                pass
+        else:
+            _DAILY_CALL_STATE.update(next_state)
+
+
+def get_daily_ai_budget_status(config: Optional[dict] = None, *, persist: bool = True) -> Dict[str, Any]:
+    """Returns today's AI call count and IDR cost spend vs configured caps."""
+    settings = openai_settings(config or {})
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    with _BUDGET_LOCK:
+        try:
+            state = _read_budget_state(today, persist=persist)
+        except (OSError, ValueError, AttributeError):
+            state = {"day": today, "count": 0, "cost_idr": 0.0, "total_tokens": 0}
+    max_cost = float(settings.get("max_daily_cost_idr", 0.0) or 0.0)
+    spent = round(float(state.get("cost_idr", 0.0) or 0.0), 2)
+    return {
+        "day": today,
+        "count": int(state.get("count", 0) or 0),
+        "max_daily_calls": int(settings.get("max_daily_calls", 0) or 0),
+        "cost_idr": spent,
+        "max_daily_cost_idr": max_cost,
+        "remaining_cost_idr": round(max(0.0, max_cost - spent), 2) if max_cost > 0 else None,
+        "total_tokens": int(state.get("total_tokens", 0) or 0),
+    }
 
 
 def _finite_float(value: Any, default: Optional[float]) -> Optional[float]:
@@ -254,12 +357,17 @@ def evaluate_ai_filter(
                 return cached_result
 
     try:
-        has_slot = _consume_daily_call_slot(int(settings["max_daily_calls"]), persist=requester is None)
+        has_slot = _consume_daily_call_slot(
+            int(settings["max_daily_calls"]),
+            persist=requester is None,
+            max_daily_cost_idr=float(settings.get("max_daily_cost_idr", 0.0) or 0.0),
+        )
         budget_error = False
     except (OSError, ValueError, AttributeError):
         has_slot = False
         budget_error = True
     if not has_slot:
+        max_cost = float(settings.get("max_daily_cost_idr", 0.0) or 0.0)
         return {
             "enabled": True,
             "provider": "openai",
@@ -273,7 +381,8 @@ def evaluate_ai_filter(
             "sl_atr_mult": default_sl_atr,
             "tp_rr": default_tp_rr,
             "reason": ("AI call counter unavailable" if budget_error
-                       else f"AI daily call cap reached ({settings['max_daily_calls']})"),
+                       else f"AI daily budget cap reached (max Rp {max_cost:.0f} / {settings['max_daily_calls']} calls)"
+                       if max_cost > 0 else f"AI daily call cap reached ({settings['max_daily_calls']})"),
             "status": "unavailable",
             "reason_code": "AI_BUDGET_UNAVAILABLE" if budget_error else "AI_BUDGET_EXHAUSTED",
             "adaptive_applied": False,
@@ -312,6 +421,7 @@ def evaluate_ai_filter(
                 for k in ("prompt_tokens", "completion_tokens", "total_tokens", "cost_idr", "cost_milli_idr")
                 if isinstance(raw_usage.get(k), (int, float)) and not isinstance(raw_usage.get(k), bool)
             }
+            _record_ai_usage(usage_meta, persist=requester is None)
         raw = _extract_decision_json(response)
 
         confidence = _finite_float(raw.get("confidence"), None)
@@ -324,6 +434,12 @@ def evaluate_ai_filter(
 
         quality_raw = str(raw.get("quality") or "").strip().upper()
         quality = quality_raw if quality_raw in ("A", "B", "C") else ("B" if approved else "C")
+        openai_raw_cfg = ai_cfg.get("openai") if isinstance(ai_cfg.get("openai"), dict) else {}
+        reject_quality_c = bool(openai_raw_cfg.get("reject_quality_c", False))
+        quality_rejected = False
+        if reject_quality_c and approved and quality == "C":
+            approved = False
+            quality_rejected = True
 
         raw_reason = str(raw.get("reason") or "").strip()
         if not raw_reason:
@@ -363,7 +479,13 @@ def evaluate_ai_filter(
             "confidence": confidence,
             "requested_risk_pct": _finite_float(raw.get("risk_pct"), None),
             "status": "approved" if approved else "rejected",
-            "reason_code": ("AI_APPROVED" if approved else "AI_CONFIDENCE_LOW" if approve_flag else "AI_REJECTED"),
+            "reason_code": (
+                "AI_APPROVED" if approved else (
+                    "AI_QUALITY_C_REJECTED" if quality_rejected else (
+                        "AI_CONFIDENCE_LOW" if approve_flag else "AI_REJECTED"
+                    )
+                )
+            ),
             "quality": quality,
             "risk_pct": round(float(risk_pct), 4),
             "sl_atr_mult": round(float(sl_atr_mult), 4),
@@ -405,4 +527,138 @@ def evaluate_ai_filter(
         "latency_ms": latency_ms,
         "adaptive_applied": False,
         "retryable": retryable and not fail_closed_approved,
+    }
+
+
+def evaluate_position_review(
+    context: Dict[str, Any],
+    config: Optional[dict] = None,
+    *,
+    requester: Optional[Callable[[str, Dict[str, Any], Dict[str, str], float], Any]] = None,
+) -> Dict[str, Any]:
+    """Evaluates an already-open MT5 position against entry vs current indicators."""
+    cfg = config or {}
+    settings = openai_settings(cfg)
+    tech_aligned = bool((context or {}).get("technical_aligned", True))
+    fallback_changed = "AI tidak tersedia; memakai status teknikal lokal"
+    if not settings["enabled"]:
+        return {
+            "enabled": False,
+            "status": "disabled",
+            "action": "HOLD",
+            "aligned": tech_aligned,
+            "confidence": None,
+            "changed": fallback_changed,
+            "reason": "AI filter nonaktif",
+            "reason_code": "AI_DISABLED",
+        }
+
+    api_key = settings["api_key"]
+    if not api_key:
+        return {
+            "enabled": True,
+            "status": "unavailable",
+            "action": "HOLD",
+            "aligned": tech_aligned,
+            "confidence": None,
+            "changed": fallback_changed,
+            "reason": "API key AI belum tersedia",
+            "reason_code": "AI_KEY_MISSING",
+        }
+
+    try:
+        has_slot = _consume_daily_call_slot(
+            int(settings["max_daily_calls"]),
+            persist=requester is None,
+            max_daily_cost_idr=float(settings.get("max_daily_cost_idr", 0.0) or 0.0),
+        )
+    except (OSError, ValueError, AttributeError):
+        has_slot = False
+    if not has_slot:
+        max_cost = float(settings.get("max_daily_cost_idr", 0.0) or 0.0)
+        return {
+            "enabled": True,
+            "status": "unavailable",
+            "action": "HOLD",
+            "aligned": tech_aligned,
+            "confidence": None,
+            "changed": fallback_changed,
+            "reason": (f"Batas biaya AI harian Rp {max_cost:.0f} habis" if max_cost > 0
+                       else f"Kuota AI harian ({settings['max_daily_calls']}) habis"),
+            "reason_code": "AI_BUDGET_EXHAUSTED",
+        }
+
+    url = settings["base_url"]
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "model": settings["model"],
+        "temperature": 0.1,
+        "max_tokens": int(settings["max_tokens"]),
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": _POSITION_REVIEW_PROMPT},
+            {"role": "user", "content": json.dumps(context or {}, default=str, separators=(",", ":"))},
+        ],
+    }
+    model_lower = str(settings["model"] or "").lower()
+    if any(tag in model_lower for tag in ("glm", "deepseek", "qwen")):
+        payload["thinking"] = {"type": "disabled"}
+
+    call = requester or _default_requester
+    started = time.monotonic()
+    usage_meta: Dict[str, Any] = {}
+    try:
+        response = call(url, payload, headers, float(settings["timeout_sec"]))
+        latency_ms = round((time.monotonic() - started) * 1000.0, 1)
+        if isinstance(response, dict) and isinstance(response.get("usage"), dict):
+            raw_usage = response["usage"]
+            usage_meta = {
+                k: raw_usage[k]
+                for k in ("prompt_tokens", "completion_tokens", "total_tokens", "cost_idr", "cost_milli_idr")
+                if isinstance(raw_usage.get(k), (int, float)) and not isinstance(raw_usage.get(k), bool)
+            }
+            _record_ai_usage(usage_meta, persist=requester is None)
+        raw = _extract_decision_json(response)
+        action_raw = str(raw.get("action") or "HOLD").strip().upper()
+        if action_raw not in ("HOLD", "MOVE_BEP", "EXIT_NOW"):
+            raise ValueError(f"Invalid position review action: {action_raw}")
+        aligned_raw = raw.get("aligned")
+        if not isinstance(aligned_raw, bool):
+            raise ValueError("Position review aligned must be boolean")
+        confidence = _finite_float(raw.get("confidence"), None)
+        if confidence is None or not 0.0 <= confidence <= 100.0:
+            raise ValueError("Position review confidence must be in [0, 100]")
+        changed = _redact_secret(str(raw.get("changed") or "Struktur harga belum berubah signifikan").strip(), api_key)
+        reason = _redact_secret(str(raw.get("reason") or f"Rekomendasi {action_raw}").strip(), api_key)
+        return {
+            "enabled": True,
+            "status": "ok",
+            "action": action_raw,
+            "aligned": aligned_raw,
+            "confidence": confidence,
+            "changed": changed,
+            "reason": reason,
+            "reason_code": f"AI_POS_{action_raw}",
+            "latency_ms": latency_ms,
+            "usage": usage_meta,
+        }
+    except urllib.error.HTTPError as exc:
+        err_msg = _redact_secret(f"HTTP {exc.code}: {exc.reason}", api_key)
+    except Exception as exc:
+        err_msg = _redact_secret(f"{type(exc).__name__}: {exc}", api_key)
+
+    latency_ms = round((time.monotonic() - started) * 1000.0, 1)
+    return {
+        "enabled": True,
+        "status": "unavailable",
+        "action": "HOLD",
+        "aligned": tech_aligned,
+        "confidence": None,
+        "changed": fallback_changed,
+        "reason": f"OpenAI error: {err_msg}",
+        "reason_code": "AI_PROVIDER_ERROR",
+        "latency_ms": latency_ms,
     }

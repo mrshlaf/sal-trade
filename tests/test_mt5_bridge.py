@@ -1224,7 +1224,8 @@ class TestFreqTradeMT5Bridge(unittest.TestCase):
 
         kb = TelegramBot("dummy_token", "123").get_main_keyboard()
         buttons = [b["text"] for row in kb["keyboard"] for b in row]
-        self.assertEqual(len(buttons), 13)
+        self.assertEqual(len(buttons), 14)
+        self.assertIn("🧠 Cek Posisi AI", buttons)
         self.assertIn("📑 Laporan Hari Ini", buttons)
         self.assertIn("🎯 Matriks Multi-TF", buttons)
         self.assertIn("💰 Rekap Hari Ini", buttons)

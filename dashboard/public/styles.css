@@ -582,6 +582,58 @@ tbody tr:hover {
   }
 }
 
+.live-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+  margin-bottom: 18px;
+}
+
+.live-card {
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  padding: 14px 16px;
+  display: grid;
+  gap: 4px;
+}
+
+.live-label {
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.live-value {
+  font-size: 1.15rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.live-sub {
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.dir-buy {
+  color: #38bdf8;
+}
+
+.dir-sell {
+  color: #facc15;
+}
+
+@media (max-width: 860px) {
+  .live-strip {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 520px) {
+  .live-strip {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   button,
   input,

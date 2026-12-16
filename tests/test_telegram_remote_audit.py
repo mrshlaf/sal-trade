@@ -34,7 +34,7 @@ class TestTelegramRemoteAudit(unittest.TestCase):
         self.bot = TelegramBot("123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11", "987654321")
 
     def test_01_keyboard_layout_and_buttons(self):
-        """Verifies exact 13-button keyboard layout across 7 rows."""
+        """Verifies exact 14-button keyboard layout across 7 rows."""
         kb = self.bot.get_main_keyboard()
         self.assertIn("keyboard", kb)
         self.assertEqual(len(kb["keyboard"]), 7, "Keyboard must have exactly 7 rows")
@@ -46,7 +46,7 @@ class TestTelegramRemoteAudit(unittest.TestCase):
             ["🔄 Reset Risk", "⚠️ Log Error"],
             ["🟢 Buka Kunci", "🛑 Kunci Darurat"],
             ["🔎 Cek Kenapa Ga Entry", "🧹 Bersihkan Log"],
-            ["📑 Laporan Hari Ini"]
+            ["🧠 Cek Posisi AI", "📑 Laporan Hari Ini"]
         ]
         
         for idx, expected_row in enumerate(expected_rows):
@@ -54,10 +54,10 @@ class TestTelegramRemoteAudit(unittest.TestCase):
             self.assertEqual(actual_row, expected_row, f"Row {idx+1} mismatch: got {actual_row}, expected {expected_row}")
         
         all_buttons = [btn["text"] for row in kb["keyboard"] for btn in row]
-        self.assertEqual(len(all_buttons), 13, "Total buttons must be exactly 13")
+        self.assertEqual(len(all_buttons), 14, "Total buttons must be exactly 14")
         self.assertTrue(kb.get("resize_keyboard"), "Keyboard must have resize_keyboard=True")
         self.assertTrue(kb.get("persistent"), "Keyboard must have persistent=True")
-        print(" [PASS] 13-button keyboard layout matches exact specification.")
+        print(" [PASS] 14-button keyboard layout matches exact specification.")
 
     def test_02_button_and_command_dispatching_trace(self):
         """Traces every command and button press against the dispatch logic in engine.py."""
@@ -97,6 +97,8 @@ class TestTelegramRemoteAudit(unittest.TestCase):
         self.assertEqual(dispatch_engine_message("🛑 kunci darurat"), "LOCKDOWN")
 
         self.assertEqual(dispatch_engine_message("🟢 buka kunci"), "RESUME")
+        self.assertEqual(dispatch_engine_message("🧠 cek posisi ai"), "AI_POSITIONS")
+        self.assertEqual(dispatch_engine_message("/cek_ai"), "AI_POSITIONS")
         self.assertEqual(dispatch_engine_message("/reset_error"), "CLEAR_ERROR")
         self.assertEqual(dispatch_engine_message("do not stop"), "DEFAULT_STATUS")
 

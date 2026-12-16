@@ -10,7 +10,7 @@
   "intraday_flat_recovery": true,
   "max_loss_per_trade_usc": 22.0,
   "max_open_trades": 4,
-  "max_same_direction_positions": 3,
+  "max_same_direction_positions": 2,
   "max_positions_per_cluster": 1,
   "reanchor_stops_on_fill": true,
   "max_entry_drift_r": 0.35,
@@ -38,12 +38,12 @@
     "atr_period": 14,
     "sl_atr_mult": 2.0,
     "tp_rr": 2.0,
-    "min_volume_ratio": 0.75,
-    "min_trend_strength": 0.35,
-    "rsi_long_min": 40.0,
-    "rsi_long_max": 78.0,
-    "rsi_short_min": 22.0,
-    "rsi_short_max": 60.0,
+    "min_volume_ratio": 1.0,
+    "min_trend_strength": 0.48,
+    "rsi_long_min": 45.0,
+    "rsi_long_max": 72.0,
+    "rsi_short_min": 28.0,
+    "rsi_short_max": 55.0,
     "max_spread_to_sl": 0.25
   },
   "ai_filter": {
@@ -52,9 +52,11 @@
       "base_url": "https://api.nusagate.com/v1/chat/completions",
       "model": "deepseek-v4.1-flash",
       "max_tokens": 350,
-      "max_daily_calls": 100,
+      "max_daily_calls": 500,
+      "max_daily_cost_idr": 500.0,
       "macro_cache_ttl_sec": 1800,
-      "min_confidence": 62.0,
+      "min_confidence": 72.0,
+      "reject_quality_c": true,
       "timeout_sec": 35.0,
       "require_approval": true,
       "allow_adaptive_sizing": true,
@@ -68,6 +70,16 @@
     "gemini": {
       "enabled": false
     }
+  },
+  "ai_position_review": {
+    "enabled": true,
+    "interval_minutes": 30,
+    "min_open_minutes": 10,
+    "alert_confidence_min": 70.0,
+    "notify_when_aligned": false,
+    "auto_move_bep": true,
+    "min_bep_profit_r": 0.4,
+    "auto_close_on_reversal": false
   },
   "swing_donchian": {
     "channel_period": 40,

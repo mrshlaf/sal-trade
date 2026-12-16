@@ -1,4 +1,4 @@
-import { parseSnapshots, summarize } from './telemetry.js';
+import { parseActivePositions, parseSnapshots, summarize } from './telemetry.js';
 
 const el = (id) => document.getElementById(id);
 const examples = JSON.parse(el('example-data').content.textContent);
@@ -16,6 +16,7 @@ let rows = examples;
 let shown = [];
 let points = [];
 let page = 0;
+let liveRefreshTimer = null;
 
 function drawChart() {
   if (!points.length) return;
@@ -125,6 +126,123 @@ function cell(value, className = '') {
   return td;
 }
 
+function directionLabel(dir) {
+  if (dir === 'BUY') return '🔵 BUY';
+  if (dir === 'SELL') return '🟡 SELL';
+  return '—';
+}
+
+function renderOpenPositions(openPositions, maxOpenTrades) {
+  const section = el('open-positions-section');
+  const tbody = el('open-rows');
+  if (!section || !tbody) return;
+  section.hidden = false;
+  if (el('live-open-count')) {
+    el('live-open-count').textContent = `${openPositions.length} / ${maxOpenTrades ?? 4} slot`;
+  }
+  if (!openPositions.length) {
+    const row = document.createElement('tr');
+    const msg = cell('Belum ada posisi terbuka yang tercatat di snapshot terbaru.', 'empty-row');
+    msg.colSpan = 7;
+    row.append(msg);
+    tbody.replaceChildren(row);
+    return;
+  }
+  tbody.replaceChildren(...openPositions.map((pos) => {
+    const row = document.createElement('tr');
+    const dirClass = pos.direction === 'BUY' ? 'dir-buy' : pos.direction === 'SELL' ? 'dir-sell' : '';
+    const openPx = pos.entryPrice !== null ? pos.entryPrice.toFixed(pos.entryPrice > 100 ? 2 : 5) : '—';
+    const curPx = pos.price !== null ? pos.price.toFixed(pos.price > 100 ? 2 : 5) : '—';
+    const pnlSign = pos.profit >= 0 ? '🟢 ' : '🔴 ';
+    row.append(
+      cell(`#${pos.ticket}`, 'symbol'),
+      cell(pos.symbol, 'symbol'),
+      cell(directionLabel(pos.direction), `direction ${dirClass}`),
+      cell(pos.volume !== null ? `${pos.volume}` : '—'),
+      cell(`${openPx} -> ${curPx}`, 'numeric'),
+      cell(`${pnlSign}${money.format(pos.profit)}`, `numeric ${tone(pos.profit)}`),
+      cell(pos.rMultiple !== null ? `${money.format(pos.rMultiple)}R` : '—', `numeric ${pos.rMultiple !== null ? tone(pos.rMultiple) : ''}`),
+    );
+    return row;
+  }));
+}
+
+function renderLiveSummary(payload) {
+  const strip = el('live-status-strip');
+  if (!strip || !payload?.hasLive) return;
+  strip.hidden = false;
+
+  const risk = payload.riskState;
+  const cfg = payload.configSummary;
+  const ai = payload.aiBudget;
+
+  if (risk) {
+    const totalPnl = Number(risk.total_pnl_usc ?? risk.daily_pnl_usc ?? 0);
+    const remaining = Number(risk.remaining_budget_usc ?? 0);
+    const realized = Number(risk.realized_pnl_usc ?? 0);
+    const floating = Number(risk.floating_pnl_usc ?? 0);
+    const pnlNode = el('live-daily-pnl');
+    pnlNode.textContent = `${totalPnl >= 0 ? '🟢' : '🔴'} ${money.format(totalPnl)} USC`;
+    pnlNode.className = `live-value ${tone(totalPnl)}`;
+    el('live-risk-sub').textContent = `Sisa kuota ${number.format(remaining)} USC · Realized ${money.format(realized)} | Float ${money.format(floating)}`;
+  }
+
+  const maxCost = Number(cfg?.aiMaxDailyCostIdr ?? 500);
+  const spentCost = Number(ai?.cost_idr ?? 0);
+  const callCount = Number(ai?.count ?? 0);
+  el('live-ai-cost').textContent = maxCost > 0
+    ? `Rp ${number.format(spentCost)} / Rp ${number.format(maxCost)}`
+    : `${callCount} panggilan`;
+  el('live-ai-sub').textContent = `${cfg?.aiModel || 'deepseek-v4.1-flash'} · ${callCount} call hari ini`;
+
+  if (cfg) {
+    const minConf = cfg.aiMinConfidence ? `${cfg.aiMinConfidence}%` : '—';
+    const minRvol = cfg.minVolumeRatio !== null && cfg.minVolumeRatio !== undefined ? `${cfg.minVolumeRatio}x` : '—';
+    const minTs = cfg.minTrendStrength !== null && cfg.minTrendStrength !== undefined ? `${cfg.minTrendStrength}` : '—';
+    el('live-filter-sub').textContent = `${(cfg.watchedSymbols || []).length} pair · Min Conf ${minConf} · RVOL ${minRvol} · TS ${minTs}`;
+  }
+}
+
+async function loadLiveTelemetry({ manual = false } = {}) {
+  try {
+    const res = await fetch('/api/live-telemetry', { cache: 'no-store' });
+    if (!res.ok) {
+      if (manual) setStatus('Endpoint live hanya tersedia saat dashboard dijalankan di VPS.', true);
+      return false;
+    }
+    const payload = await res.json();
+    if (!payload?.hasLive) {
+      if (manual) setStatus('Belum ada data CSV live di VPS saat ini.');
+      return false;
+    }
+
+    el('status-pill').textContent = 'Live VPS · Aktif';
+    el('refresh-live').hidden = false;
+    const maxOpen = payload.configSummary?.maxOpenTrades ?? 4;
+    const active = payload.csvText ? parseActivePositions(payload.csvText) : [];
+    renderLiveSummary(payload);
+    renderOpenPositions(active, maxOpen);
+
+    if (payload.csvText) {
+      const { exits, skipped } = parseSnapshots(payload.csvText);
+      const timeLabel = timestamp.format(Date.parse(payload.updatedAt || '') || Date.now());
+      setData(exits, `Live VPS (${timeLabel}) · ${number.format(exits.length)} posisi selesai · ${active.length} aktif`, false);
+      setStatus(skipped ? `${number.format(skipped)} baris EXIT dilewati.` : '');
+    } else {
+      setData([], 'Live VPS aktif · Menunggu posisi selesai pertama', false);
+    }
+    if (!liveRefreshTimer) {
+      liveRefreshTimer = window.setInterval(() => {
+        if (!document.hidden) loadLiveTelemetry();
+      }, 30000);
+    }
+    return true;
+  } catch {
+    if (manual) setStatus('Gagal memuat data live VPS.', true);
+    return false;
+  }
+}
+
 function renderTable() {
   const table = el('trade-rows');
   const start = page * pageSize;
@@ -141,10 +259,10 @@ function renderTable() {
       const row = document.createElement('tr');
       row.append(
         cell(exit.symbol, 'symbol'),
-        cell(exit.direction || '—', `direction ${exit.direction === 'BUY' ? 'positive' : exit.direction === 'SELL' ? 'negative' : ''}`),
+        cell(directionLabel(exit.direction), `direction ${exit.direction === 'BUY' ? 'dir-buy' : exit.direction === 'SELL' ? 'dir-sell' : ''}`),
         cell(timestamp.format(exit.date)),
         cell(exit.reason || '—', 'reason'),
-        cell(money.format(exit.profit), `numeric ${tone(exit.profit)}`),
+        cell(`${exit.profit >= 0 ? '🟢 ' : '🔴 '}${money.format(exit.profit)}`, `numeric ${tone(exit.profit)}`),
         cell(exit.rMultiple === null ? '—' : money.format(exit.rMultiple), `numeric ${exit.rMultiple !== null ? tone(exit.rMultiple) : ''}`),
       );
       return row;
@@ -241,6 +359,10 @@ el('reset-example').addEventListener('click', () => {
   setStatus('');
   setData(examples, 'Contoh riwayat · 8 posisi selesai · 7–13 November 2026', false);
 });
+el('refresh-live')?.addEventListener('click', () => {
+  setStatus('Menyegarkan data live VPS…');
+  loadLiveTelemetry({ manual: true });
+});
 el('range').addEventListener('change', render);
 el('symbol').addEventListener('change', render);
 el('direction').addEventListener('change', render);
@@ -253,4 +375,9 @@ el('next-page').addEventListener('click', () => {
   renderTable();
 });
 new ResizeObserver(drawChart).observe(el('plot'));
-setData(examples, 'Contoh riwayat · 8 posisi selesai · 7–13 November 2026', false);
+(async () => {
+  const loaded = await loadLiveTelemetry();
+  if (!loaded) {
+    setData(examples, 'Contoh riwayat · 8 posisi selesai · 7–13 November 2026', false);
+  }
+})();

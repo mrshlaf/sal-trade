@@ -7,7 +7,7 @@ const lifetime = 8 * 60 * 60;
 const commonHeaders = {
   'Cache-Control': 'private, no-store, max-age=0',
   'Vercel-CDN-Cache-Control': 'no-store',
-  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
   'Content-Type': 'text/html; charset=utf-8',
   'Referrer-Policy': 'no-referrer',
   'X-Content-Type-Options': 'nosniff',
@@ -111,6 +111,13 @@ async function handle(request) {
   return redirect({
     'Set-Cookie': cookieHeader(request, `${payload}.${sign(payload)}`, lifetime),
   });
+}
+
+export function isAuthenticatedRequest(request) {
+  const password = process.env.DASHBOARD_PASSWORD;
+  const secret = process.env.DASHBOARD_SESSION_SECRET;
+  if (!password || !secret || secret.length < 32) return false;
+  return hasSession(request, signer(secret, password));
 }
 
 export default { fetch: handle };

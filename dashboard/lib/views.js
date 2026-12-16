@@ -56,7 +56,7 @@ export function dashboardPage() {
     <div class="frame topbar-inner">
       ${brand}
       <div class="topbar-meta">
-        <span class="status-pill">Riwayat CSV</span>
+        <span id="status-pill" class="status-pill">Riwayat CSV</span>
         <form method="post" action="/">
           <input type="hidden" name="action" value="logout">
           <button class="logout" type="submit">Keluar</button>
@@ -68,9 +68,10 @@ export function dashboardPage() {
     <div class="intro">
       <div>
         <h1>Kinerja trading &amp; audit telemetri</h1>
-        <p id="data-description">Contoh riwayat · 8 posisi selesai · 7–13 November 2026</p>
+        <p id="data-description">Memuat data live VPS…</p>
       </div>
       <div class="source-actions">
+        <button id="refresh-live" class="quiet" type="button" hidden>Segarkan Live</button>
         <button id="reset-example" class="quiet" type="button" hidden>Snapshot bawaan</button>
         <button id="import-csv" class="primary" type="button">Impor CSV</button>
         <input type="file" id="csv-file" accept=".csv,text/csv" hidden>
@@ -79,6 +80,39 @@ export function dashboardPage() {
 
     <p id="import-message" class="import-message" role="status" hidden></p>
     <noscript><p class="form-error">Aktifkan JavaScript untuk membaca CSV dan menampilkan grafik.</p></noscript>
+
+    <section id="live-status-strip" class="live-strip" aria-label="Ringkasan Live VPS" hidden>
+      <div class="live-card">
+        <span class="live-label">PnL &amp; Batas Rugi Hari Ini</span>
+        <strong id="live-daily-pnl" class="live-value">—</strong>
+        <span id="live-risk-sub" class="live-sub">—</span>
+      </div>
+      <div class="live-card">
+        <span class="live-label">Biaya Token AI Harian</span>
+        <strong id="live-ai-cost" class="live-value">—</strong>
+        <span id="live-ai-sub" class="live-sub">—</span>
+      </div>
+      <div class="live-card">
+        <span class="live-label">Posisi Aktif &amp; Filter Entry</span>
+        <strong id="live-open-count" class="live-value">—</strong>
+        <span id="live-filter-sub" class="live-sub">—</span>
+      </div>
+    </section>
+
+    <section id="open-positions-section" class="history" aria-labelledby="open-title" hidden>
+      <div class="section-header">
+        <div>
+          <h2 id="open-title">Posisi Aktif (Snapshot Terkini)</h2>
+          <p id="open-positions-sub">Diperbarui otomatis dari <code>trade_snapshots.csv</code> tiap 30 detik.</p>
+        </div>
+      </div>
+      <div class="table-scroll" tabindex="0" role="region" aria-label="Daftar posisi aktif">
+        <table>
+          <thead><tr><th scope="col">Tiket</th><th scope="col">Simbol</th><th scope="col">Arah</th><th scope="col">Lot</th><th scope="col" class="numeric">Harga Buka / Live</th><th scope="col" class="numeric">Floating (USC)</th><th scope="col" class="numeric">R</th></tr></thead>
+          <tbody id="open-rows"></tbody>
+        </table>
+      </div>
+    </section>
 
     <section class="performance" aria-labelledby="performance-title">
       <div class="performance-main">

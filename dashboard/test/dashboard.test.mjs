@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import handler from '../api/dashboard.js';
-import { parseSnapshots, summarize } from '../public/telemetry.js';
+import { createDashboardServer } from '../local.mjs';
+import { parseActivePositions, parseSnapshots, summarize } from '../public/telemetry.js';
 
 const testEnv = {
   DASHBOARD_PASSWORD: 'test-password-only',
@@ -110,4 +114,58 @@ test('parseSnapshots parses EXIT rows, skips invalid rows, and summarize calcula
   assert.equal(stats.avgR, 0.75);
 
   assert.throws(() => parseSnapshots('a,b\n1,2'), /Format CSV berbeda/);
+});
+
+test('parseActivePositions extracts open tickets without matching EXIT and /api/live-telemetry enforces session auth', async () => {
+  const csv = [
+    'timestamp,ticket,symbol,direction,volume,event_type,elapsed_minutes,price,profit_usc,r_multiple,sl_level,tp_level,entry_price',
+    '2026-12-16 14:33:11 UTC,1001,BTCUSDc,SELL,0.02,ENTRY,0,43540.31,0.0,0.0,43983.91,42655.96,43540.31',
+    '2026-12-16 14:38:11 UTC,1001,BTCUSDc,SELL,0.02,SNAPSHOT_5M,5,43320.0,4.4,0.5,43983.91,42655.96,43540.31',
+    '2026-12-16 14:33:12 UTC,1002,EURUSDc,SELL,0.06,ENTRY,0,1.0707,0.0,0.0,1.0718,1.06851,1.0707',
+    '2026-12-16 14:46:10 UTC,1002,EURUSDc,SELL,0.06,EXIT,13,1.07016,3.24,0.49,1.07016,1.06851,1.0707',
+  ].join('\n');
+  const active = parseActivePositions(csv);
+  assert.equal(active.length, 1);
+  assert.equal(active[0].ticket, '1001');
+  assert.equal(active[0].profit, 4.4);
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sal-dash-'));
+  try {
+    await fs.writeFile(path.join(tmpDir, 'trade_snapshots.csv'), csv, 'utf8');
+    await fs.writeFile(path.join(tmpDir, 'ai_call_budget.json'), JSON.stringify({ day: '2026-12-16', count: 5, cost_idr: 12.5 }), 'utf8');
+    await fs.writeFile(path.join(tmpDir, 'risk_state.json'), JSON.stringify({ total_pnl_usc: 7.64, remaining_budget_usc: 60.0 }), 'utf8');
+    await fs.writeFile(path.join(tmpDir, 'config.json'), JSON.stringify({ watched_symbols: ['BTCUSDc'], ai_filter: { openai: { max_daily_cost_idr: 500 } } }), 'utf8');
+
+    await withEnv(testEnv, async () => {
+      const server = createDashboardServer(tmpDir);
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const { port } = server.address();
+      const base = `http://127.0.0.1:${port}`;
+      try {
+        const unauth = await fetch(`${base}/api/live-telemetry`);
+        assert.equal(unauth.status, 401);
+
+        const login = await fetch(`${base}/`, {
+          method: 'POST',
+          redirect: 'manual',
+          headers: { 'content-type': 'application/x-www-form-urlencoded', origin: base },
+          body: 'action=login&password=test-password-only',
+        });
+        assert.equal(login.status, 303);
+        const cookie = login.headers.get('set-cookie').split(';')[0];
+
+        const live = await fetch(`${base}/api/live-telemetry`, { headers: { cookie } });
+        assert.equal(live.status, 200);
+        const body = await live.json();
+        assert.equal(body.hasLive, true);
+        assert.equal(body.aiBudget.cost_idr, 12.5);
+        assert.equal(body.configSummary.aiMaxDailyCostIdr, 500);
+        assert.match(body.csvText, /1001/);
+      } finally {
+        await new Promise((resolve) => server.close(resolve));
+      }
+    });
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
 });

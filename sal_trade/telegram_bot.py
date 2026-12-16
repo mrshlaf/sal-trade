@@ -314,7 +314,7 @@ class TelegramBot:
                 [{"text": "🔄 Reset Risk"}, {"text": "⚠️ Log Error"}],
                 [{"text": "🟢 Buka Kunci"}, {"text": "🛑 Kunci Darurat"}],
                 [{"text": "🔎 Cek Kenapa Ga Entry"}, {"text": "🧹 Bersihkan Log"}],
-                [{"text": "📑 Laporan Hari Ini"}]
+                [{"text": "🧠 Cek Posisi AI"}, {"text": "📑 Laporan Hari Ini"}]
             ],
             "resize_keyboard": True,
             "persistent": True
@@ -584,6 +584,15 @@ def handle_status_command(bot: TelegramBot):
     version = cfg.get("version", "")
     loss_cd_min = int(cfg.get("loss_cooldown_sec", 900)) // 60
 
+    ai_budget_line = ""
+    try:
+        from sal_trade.ai_filter import get_daily_ai_budget_status
+        ai_b = get_daily_ai_budget_status(cfg)
+        if ai_b.get("max_daily_cost_idr", 0.0) > 0:
+            ai_budget_line = f"• *Biaya AI Hari Ini*: `Rp {ai_b['cost_idr']:.2f} / Rp {ai_b['max_daily_cost_idr']:.0f}` (`{ai_b['count']}` call)\n"
+    except Exception:
+        ai_budget_line = ""
+
     auto_exec_line = "🟢 FULL-AUTO AKTIF" if cfg.get("auto_execution", True) else "⏸️ MONITOR ONLY (OFF)"
     text = (
         f"{SEPARATOR}\n"
@@ -593,6 +602,7 @@ def handle_status_command(bot: TelegramBot):
         f"• *Status Engine* : {status_icon}\n"
         f"• *Auto BUY/SELL* : {auto_exec_line}\n"
         f"• *Biaya entry*   : {costs_label}\n"
+        + ai_budget_line +
         f"• *Host Runner*   : *{env_str}*\n"
         f"• *Akun / Server* : `{acc.get('login')}` ({acc.get('server')})\n"
         f"• *Saldo (USC)*   : `{float(acc.get('balance') or 0.0):.2f} USC` (~Rp {int(float(acc.get('balance') or 0.0)*rate):,})\n"

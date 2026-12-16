@@ -110,6 +110,7 @@ def openai_settings(config) -> dict:
         "timeout_sec": _as_float(oa.get("timeout_sec"), 20.0, minimum=0.1),
         "max_tokens": int(_as_float(oa.get("max_tokens"), 240, minimum=64)),
         "max_daily_calls": int(_as_float(oa.get("max_daily_calls"), 100, minimum=0)),
+        "max_daily_cost_idr": _as_float(oa.get("max_daily_cost_idr"), 0.0, minimum=0.0),
         "macro_cache_ttl_sec": _as_float(oa.get("macro_cache_ttl_sec"), 0.0, minimum=0.0),
         "require_approval": _as_bool(oa.get("require_approval"), True),
         "allow_adaptive_sizing": _as_bool(oa.get("allow_adaptive_sizing"), True),
