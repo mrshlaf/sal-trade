@@ -1339,6 +1339,46 @@ class LineByLineAuditFixTests(unittest.TestCase):
                 self.assertIsNone(s_next["profit_lock_floor_usc"])
                 self.assertEqual(s_next["daily_peak_pnl_usc"], 0.0)
 
+    def test_daily_profit_log_and_telegram_command(self):
+        import tempfile
+        from sal_trade import telegram_bot, telemetry_logger
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = os.path.join(tmp, "daily_profit_log.csv")
+            risk = {
+                "date": "2026-12-17",
+                "realized_pnl_usc": 18.50,
+                "floating_pnl_usc": 4.25,
+                "total_pnl_usc": 22.75,
+                "daily_peak_pnl_usc": 35.10,
+                "profit_lock_floor_usc": None,
+                "profit_lock_triggered": False,
+                "remaining_budget_usc": 83.35,
+                "halt_type": None,
+            }
+            bot = MagicMock()
+            bot.get_main_keyboard.return_value = {"keyboard": []}
+            with patch.object(telemetry_logger, "DAILY_PROFIT_LOG_PATH", log_path), \
+                 patch.object(telegram_bot, "load_config", return_value={"ai_filter": {"openai": {"max_daily_cost_idr": 500.0}}}), \
+                 patch.object(telegram_bot, "idr_rate", return_value=165.0), \
+                 patch.object(telegram_bot, "sync_risk_status", return_value=risk), \
+                 patch("sal_trade.ai_filter.get_daily_ai_budget_status", return_value={"count": 12, "cost_idr": 4.5, "max_daily_cost_idr": 500.0}):
+                telegram_bot.handle_daily_profit_command(bot)
+
+            rows = telemetry_logger.read_daily_profit_log(limit=7, path=log_path)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["date"], "2026-12-17")
+            self.assertEqual(rows[0]["total_pnl_usc"], "22.75")
+            self.assertEqual(rows[0]["ai_cost_idr"], "4.50")
+
+            bot.send_message.assert_called_once()
+            msg = bot.send_message.call_args.args[0]
+            self.assertIn("DAILY PROFIT & LOG HARIAN", msg)
+            self.assertIn("+22.75 USC", msg)
+            self.assertIn("Rp 4.50 / Rp 500", msg)
+            bot.send_document.assert_called_once()
+            self.assertEqual(bot.send_document.call_args.args[0], log_path)
+
 
 if __name__ == "__main__":
     unittest.main()

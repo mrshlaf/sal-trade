@@ -320,7 +320,7 @@ class ClusterCapAndReplayParityTests(unittest.TestCase):
         bot.get_main_keyboard.return_value = TelegramBot.get_main_keyboard(bot)
         kb = bot.get_main_keyboard()
         labels = [btn["text"] for row in kb["keyboard"] for btn in row]
-        self.assertEqual(len(labels), 14)
+        self.assertEqual(len(labels), 15)
         for lbl in labels:
             self.assertNotEqual(engine.normalize_command(lbl), "unknown", f"Unmapped button: {lbl}")
 

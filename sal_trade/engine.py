@@ -37,7 +37,8 @@ from sal_trade.telegram_bot import (
     TelegramBot, format_executed_trade_card, handle_status_command,
     handle_positions_command, handle_audit_command, handle_callback_query, SEPARATOR,
     get_runner_environment, handle_matrix_command, handle_recap_command,
-    handle_reset_risk_command, request_full_risk_reset, send_daily_report
+    handle_reset_risk_command, request_full_risk_reset, send_daily_report,
+    handle_daily_profit_command
 )
 from sal_trade.telemetry_logger import (
     update_position_telemetry, record_closed_positions_telemetry,
@@ -2522,6 +2523,7 @@ def dispatch_command(bot: TelegramBot, clean: str, max_loss: float = 100.0):
             f"`/recap`       : Rekapitulasi performa & profit factor hari ini\n"
             f"`/positions`   : Cek posisi terbuka & tombol BEP/Close\n"
             f"`/cek_ai`      : 🧠 Evaluasi AI posisi terbuka vs kondisi entry\n"
+            f"`/daily_profit`: 💵 Catat & cek log profit harian (CSV)\n"
             f"`/audit`       : Unduh dan ringkas rekaman telemetri CSV\n"
             f"`/error`       : Cek log error & unduh error.log jika ada masalah\n"
             f"`/clear_error` : Bersihkan dan reset berkas error.log\n"
@@ -2538,6 +2540,8 @@ def dispatch_command(bot: TelegramBot, clean: str, max_loss: float = 100.0):
         handle_positions_command(bot)
     elif clean == "ai_positions":
         handle_ai_positions_command(bot)
+    elif clean == "daily_profit":
+        handle_daily_profit_command(bot)
     elif clean == "matrix":
         handle_matrix_command(bot)
     elif clean == "recap":
@@ -2610,11 +2614,14 @@ def normalize_command(text):
         "cek_ai": "ai_positions", "cek ai": "ai_positions",
         "ai_posisi": "ai_positions", "ai posisi": "ai_positions",
         "ai_positions": "ai_positions", "ai": "ai_positions",
+        "💵 daily profit": "daily_profit", "daily profit": "daily_profit",
+        "daily_profit": "daily_profit", "profit harian": "daily_profit",
+        "profit": "daily_profit", "log profit": "daily_profit",
     }
     if value.startswith("/"):
         value = value[1:].split("@", 1)[0]
     value = aliases.get(value, value)
-    valid = {"help", "status", "scan", "positions", "ai_positions", "matrix", "recap", "audit",
+    valid = {"help", "status", "scan", "positions", "ai_positions", "daily_profit", "matrix", "recap", "audit",
              "reset", "error", "clear_error", "resume", "stop", "close_all", "check", "report"}
     return value if value in valid else "unknown"
 

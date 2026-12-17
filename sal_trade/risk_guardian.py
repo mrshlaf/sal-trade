@@ -26,6 +26,7 @@ from sal_trade.mt5_client import (
 
 STATE_PATH = os.path.join(os.path.dirname(__file__), "risk_state.json")
 _STATE_LOCK = threading.RLock()
+_DAILY_PROFIT_LOG_TS: Dict[str, Any] = {"ts": 0.0, "date": None, "halted": None, "floor": None}
 
 
 def _daily_limit(config):
@@ -434,7 +435,30 @@ def sync_risk_status() -> Dict[str, Any]:
             except UnicodeEncodeError:
                 print(f"[CIRCUIT BREAKER TRIGGERED] {state['halt_reason']}")
 
+    _maybe_log_daily_profit(cfg, state)
     return _persist_status(state)
+
+
+def _maybe_log_daily_profit(cfg: dict, state: Dict[str, Any]) -> None:
+    """Persists today's daily profit snapshot cleanly without blocking or polluting test STATE_PATH."""
+    if not state.get("data_available"):
+        return
+    import time as _time
+    now = _time.time()
+    cur_sig = (state.get("date"), bool(state.get("halted")), state.get("profit_lock_floor_usc"))
+    prev_sig = (_DAILY_PROFIT_LOG_TS.get("date"), _DAILY_PROFIT_LOG_TS.get("halted"), _DAILY_PROFIT_LOG_TS.get("floor"))
+    if cur_sig == prev_sig and (now - float(_DAILY_PROFIT_LOG_TS.get("ts") or 0.0)) < 60.0:
+        return
+    try:
+        from sal_trade.telemetry_logger import record_daily_profit_snapshot
+        from sal_trade.ai_filter import get_daily_ai_budget_status
+        log_path = os.path.join(os.path.dirname(os.path.abspath(STATE_PATH)), "daily_profit_log.csv")
+        rate = float((cfg.get("telegram") or {}).get("rate_usd_to_idr", 165.0) or 165.0)
+        ai_b = get_daily_ai_budget_status(cfg)
+        record_daily_profit_snapshot(state, ai_budget=ai_b, rate_idr=rate, path=log_path)
+        _DAILY_PROFIT_LOG_TS.update({"ts": now, "date": cur_sig[0], "halted": cur_sig[1], "floor": cur_sig[2]})
+    except Exception:
+        pass
 
 
 def _apply_daily_profit_lock(

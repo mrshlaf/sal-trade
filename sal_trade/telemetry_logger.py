@@ -17,7 +17,13 @@ from sal_trade.runtime import atomic_json
 
 
 CSV_PATH = os.path.join(os.path.dirname(__file__), "trade_snapshots.csv")
+DAILY_PROFIT_LOG_PATH = os.path.join(os.path.dirname(__file__), "daily_profit_log.csv")
 TRACKER_STATE_PATH = os.path.join(os.path.dirname(__file__), "telemetry_state.json")
+DAILY_PROFIT_HEADERS = [
+    "date", "realized_pnl_usc", "floating_pnl_usc", "total_pnl_usc", "total_pnl_idr",
+    "daily_peak_pnl_usc", "profit_lock_floor_usc", "profit_lock_triggered",
+    "remaining_budget_usc", "ai_calls", "ai_cost_idr", "halt_type", "updated_at_utc",
+]
 CSV_HEADERS = [
     "timestamp", "ticket", "symbol", "direction", "volume", "event_type",
     "elapsed_minutes", "price", "profit_usc", "r_multiple", "sl_level",
@@ -662,3 +668,80 @@ def load_report_state():
 
 def save_report_state(state):
     atomic_json(REPORT_STATE_PATH, state)
+
+
+def record_daily_profit_snapshot(
+    risk_state: Dict[str, Any],
+    *,
+    ai_budget: Optional[Dict[str, Any]] = None,
+    rate_idr: float = 165.0,
+    path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Upserts one persistent daily profit row per local date into daily_profit_log.csv."""
+    target = Path(path or DAILY_PROFIT_LOG_PATH)
+    date_str = str(risk_state.get("date") or datetime.now(timezone.utc).strftime("%Y-%m-%d"))
+    realized = round(float(risk_state.get("realized_pnl_usc") or 0.0), 2)
+    floating = round(float(risk_state.get("floating_pnl_usc") or 0.0), 2)
+    total_usc = round(float(risk_state.get("total_pnl_usc") or 0.0), 2)
+    total_idr = int(round(total_usc * float(rate_idr or 165.0)))
+    peak_usc = round(float(risk_state.get("daily_peak_pnl_usc") or 0.0), 2)
+    floor_raw = risk_state.get("profit_lock_floor_usc")
+    floor_str = f"{float(floor_raw):.2f}" if isinstance(floor_raw, (int, float)) and math.isfinite(floor_raw) else ""
+    ai_calls = int((ai_budget or {}).get("count") or 0)
+    ai_cost = round(float((ai_budget or {}).get("cost_idr") or 0.0), 2)
+    row = {
+        "date": date_str,
+        "realized_pnl_usc": f"{realized:.2f}",
+        "floating_pnl_usc": f"{floating:.2f}",
+        "total_pnl_usc": f"{total_usc:.2f}",
+        "total_pnl_idr": str(total_idr),
+        "daily_peak_pnl_usc": f"{peak_usc:.2f}",
+        "profit_lock_floor_usc": floor_str,
+        "profit_lock_triggered": "1" if risk_state.get("profit_lock_triggered") else "0",
+        "remaining_budget_usc": f"{float(risk_state.get('remaining_budget_usc') or 0.0):.2f}",
+        "ai_calls": str(ai_calls),
+        "ai_cost_idr": f"{ai_cost:.2f}",
+        "halt_type": str(risk_state.get("halt_type") or ""),
+        "updated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+    }
+
+    with _CSV_LOCK:
+        existing_rows = []
+        if target.exists() and target.stat().st_size > 0:
+            try:
+                with target.open("r", encoding="utf-8", newline="") as source:
+                    existing_rows = [dict(r) for r in csv.DictReader(source) if r.get("date")]
+            except (OSError, csv.Error):
+                existing_rows = []
+        by_date = {r["date"]: r for r in existing_rows}
+        by_date[date_str] = row
+        ordered = [by_date[d] for d in sorted(by_date.keys())]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(dir=target.parent, suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=DAILY_PROFIT_HEADERS, extrasaction="ignore")
+                writer.writeheader()
+                writer.writerows(ordered)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, target)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+    return row
+
+
+def read_daily_profit_log(*, limit: int = 30, path: Optional[str] = None) -> list[Dict[str, Any]]:
+    """Reads recorded daily profit log rows ordered newest-first."""
+    target = Path(path or DAILY_PROFIT_LOG_PATH)
+    if not target.exists() or target.stat().st_size == 0:
+        return []
+    with _CSV_LOCK:
+        try:
+            with target.open("r", encoding="utf-8", newline="") as source:
+                rows = [dict(r) for r in csv.DictReader(source) if r.get("date")]
+        except (OSError, csv.Error):
+            return []
+    rows.sort(key=lambda r: r.get("date", ""), reverse=True)
+    return rows[: max(1, int(limit))]

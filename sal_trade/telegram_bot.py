@@ -314,7 +314,8 @@ class TelegramBot:
                 [{"text": "🔄 Reset Risk"}, {"text": "⚠️ Log Error"}],
                 [{"text": "🟢 Buka Kunci"}, {"text": "🛑 Kunci Darurat"}],
                 [{"text": "🔎 Cek Kenapa Ga Entry"}, {"text": "🧹 Bersihkan Log"}],
-                [{"text": "🧠 Cek Posisi AI"}, {"text": "📑 Laporan Hari Ini"}]
+                [{"text": "🧠 Cek Posisi AI"}, {"text": "💵 Daily Profit"}],
+                [{"text": "📑 Laporan Hari Ini"}]
             ],
             "resize_keyboard": True,
             "persistent": True
@@ -1189,3 +1190,72 @@ def send_daily_report(bot: TelegramBot, day, *, title: str = "LAPORAN HARIAN", a
         except OSError:
             pass
         _send_signal_attachments(bot)
+
+
+def handle_daily_profit_command(bot: TelegramBot):
+    """Logs today's live daily profit snapshot and sends daily profit history + CSV."""
+    from sal_trade.ai_filter import get_daily_ai_budget_status
+    from sal_trade.telemetry_logger import (
+        DAILY_PROFIT_LOG_PATH,
+        read_daily_profit_log,
+        record_daily_profit_snapshot,
+    )
+
+    cfg = load_config()
+    rate = idr_rate()
+    mt5_live = True
+    try:
+        risk = sync_risk_status()
+    except MT5DataError:
+        mt5_live = False
+        risk = load_risk_state()
+
+    ai_b = get_daily_ai_budget_status(cfg)
+    today_row = record_daily_profit_snapshot(risk, ai_budget=ai_b, rate_idr=rate)
+    history = read_daily_profit_log(limit=7)
+
+    total_usc = float(risk.get("total_pnl_usc") or 0.0)
+    realized_usc = float(risk.get("realized_pnl_usc") or 0.0)
+    floating_usc = float(risk.get("floating_pnl_usc") or 0.0)
+    total_idr = int(round(total_usc * rate))
+    pnl_icon = "🟢" if total_usc >= 0 else "🔴"
+    peak_usc = float(risk.get("daily_peak_pnl_usc") or 0.0)
+    floor_v = risk.get("profit_lock_floor_usc")
+    lock_txt = f"🔒 Lantai `+{float(floor_v):.2f} USC`" if floor_v is not None else "⏳ Menunggu `+60→+30 / +90→+65`"
+    max_cost = float(ai_b.get("max_daily_cost_idr") or 500.0)
+
+    hist_lines = []
+    for item in history:
+        d_total = float(item.get("total_pnl_usc") or 0.0)
+        d_idr = int(float(item.get("total_pnl_idr") or 0))
+        d_peak = float(item.get("daily_peak_pnl_usc") or 0.0)
+        h_icon = "🟢" if d_total >= 0 else "🔴"
+        lock_flag = f" · 🔒 +{item['profit_lock_floor_usc']}" if item.get("profit_lock_floor_usc") else ""
+        hist_lines.append(
+            f"• `{item['date']}`: {h_icon} `{d_total:+.2f} USC` (~Rp {d_idr:,}) · Puncak `+{d_peak:.2f}`{lock_flag}"
+        )
+
+    sync_note = "Live MT5" if mt5_live else "Cache lokal (MT5 offline)"
+    msg = (
+        f"{SEPARATOR}\n"
+        f"💵 *DAILY PROFIT & LOG HARIAN*\n"
+        f"{SEPARATOR}\n"
+        f"• *Tanggal*      : `{today_row['date']}` ({sync_note})\n"
+        f"• *Total PnL*    : {pnl_icon} `{total_usc:+.2f} USC` (~Rp {total_idr:,})\n"
+        f"  ├ Realized     : `{realized_usc:+.2f} USC`\n"
+        f"  └ Floating     : `{floating_usc:+.2f} USC`\n"
+        f"• *Puncak Hari*  : `+{peak_usc:.2f} USC`\n"
+        f"• *Profit Lock*  : {lock_txt}\n"
+        f"• *Biaya AI*     : `Rp {float(ai_b.get('cost_idr') or 0.0):.2f} / Rp {max_cost:.0f}` (`{int(ai_b.get('count') or 0)}` call)\n"
+        f"• *Tercatat di*  : `sal_trade/daily_profit_log.csv`\n"
+        f"{SEPARATOR}\n"
+        f"📆 *Riwayat Terakhir ({len(history)} hari)*:\n"
+        + ("\n".join(hist_lines) if hist_lines else "• Belum ada histori.") +
+        f"\n{SEPARATOR}"
+    )
+    bot.send_message(msg, reply_markup=bot.get_main_keyboard())
+    try:
+        if os.path.exists(DAILY_PROFIT_LOG_PATH) and os.path.getsize(DAILY_PROFIT_LOG_PATH) > 0:
+            bot.send_document(DAILY_PROFIT_LOG_PATH, caption="💵 Log Profit Harian (daily_profit_log.csv)")
+    except OSError:
+        pass
