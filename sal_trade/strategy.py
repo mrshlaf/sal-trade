@@ -1433,9 +1433,10 @@ def evaluate_quant_trend_setup(
         "time": str(last["date"]) if "date" in df.columns else "",
     }
 
+    spread_to_atr = spread_price / atr
     if use_retest:
-        spread_to_atr = spread_price / atr
-        ai_context.update(trigger_time=reaction["trigger_time"], m15_close=base_info["m15_close"],
+        ai_context.update(setup_type="retest_m5",
+                          trigger_time=reaction["trigger_time"], m15_close=base_info["m15_close"],
                           retest_m5={
                               "ema_8": reaction["ema_8"], "ema_21": reaction["ema_21"],
                               "ema_55": reaction["ema_55"],
@@ -1443,6 +1444,28 @@ def evaluate_quant_trend_setup(
                               "wick_depth_atr_m15": round(reaction["wick_depth_from_ema8"] / atr, 4),
                               "extension_from_ema8_atr_m15": round(abs(close - reaction["ema_8"]) / atr, 4),
                               "rechecked_m15": reaction["rechecked_m15"],
+                          },
+                          spread_to_atr=round(spread_to_atr, 4),
+                          spread_to_base_sl=round(spread_to_atr / default_sl_atr, 4),
+                          base_sl_atr_mult=default_sl_atr, base_tp_rr=default_tp_rr,
+                          maximum_risk_pct=default_risk_pct)
+    else:
+        open_px = float(last["open"])
+        high_px = float(last["high"])
+        low_px = float(last["low"])
+        sign = 1.0 if direction == "BUY" else -1.0
+        upper_wick = max(0.0, high_px - max(open_px, close))
+        lower_wick = max(0.0, min(open_px, close) - low_px)
+        adverse_wick = upper_wick if direction == "BUY" else lower_wick
+        support_wick = lower_wick if direction == "BUY" else upper_wick
+        ai_context.update(setup_type="m15_quant_trend",
+                          m15_candle={
+                              "body_atr": round(abs(close - open_px) / atr, 4),
+                              "directional_body_atr": round(sign * (close - open_px) / atr, 4),
+                              "adverse_wick_atr": round(adverse_wick / atr, 4),
+                              "support_wick_atr": round(support_wick / atr, 4),
+                              "extension_from_ema_fast_atr": round(abs(close - ema_fast) / atr, 4),
+                              "ema_separation_atr": round(abs(ema_fast - ema_slow) / atr, 4),
                           },
                           spread_to_atr=round(spread_to_atr, 4),
                           spread_to_base_sl=round(spread_to_atr / default_sl_atr, 4),

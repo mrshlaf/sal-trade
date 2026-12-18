@@ -1,7 +1,8 @@
 # Operasi Sal-Trade di VPS Ubuntu
 
 Lihat [audit entry 18 Desember 2026](audit-entry-2026-12-18.md) untuk hasil pemeriksaan VPS sebelum retest berjalan.
-Lihat [uji perak dan AI retest](audit-commodity-ai-2026-12-18.md) untuk hasil rilis berikutnya.
+Lihat [uji perak dan AI retest](audit-commodity-ai-2026-12-18.md) untuk hasil uji awal perak dan AI retest.
+Lihat [audit aktivasi AI baru di live M15 & skrining kandidat](audit-live-m15-ai-2026-12-18.md) untuk rilis produksi aktif M15 + AI baru serta perluasan shadow multi-simbol.
 
 ## Layanan
 
@@ -11,7 +12,7 @@ Lihat [uji perak dan AI retest](audit-commodity-ai-2026-12-18.md) untuk hasil ri
 | `mt5-terminal.service` | Terminal broker di Wine |
 | `sal-trade-bot.service` | Bot produksi, Telegram, dan pengelolaan posisi |
 | `sal-trade-dashboard.service` | Dashboard yang membaca telemetri produksi |
-| `sal-trade-shadow@ubuntu.service` | Pembanding teknikal M15 dan retest M5, plus uji XAGUSDc terpisah |
+| `sal-trade-shadow@ubuntu.service` | Pembanding teknikal M15 dan retest M5, plus skrining multi-kandidat non-watched (`XAGUSDc`, `US30c`, `US500c`, `USTECc`, `AUDUSDc`, `USDCADc`, `EURJPYc`, `GBPJPYc`) |
 
 Shadow membaca candle dan quote dari terminal yang sama memakai Python di Wine. Shadow memakai log dan lock sendiri. Ia tidak membuat order, mengirim pesan Telegram, atau memanggil NusaGate. Jangan salin token, kata sandi, atau state produksi ke folder shadow.
 
@@ -28,7 +29,7 @@ base="$HOME/.local/share/sal-trade-shadow"
 release="$base/releases/COMMIT"
 install -d -m 700 "$release" "$base/data"
 tar -xzf "$HOME/sal-trade-release.tar.gz" -C "$release"
-(cd "$release" && bash deploy/run-shadow.sh --commodity-candidate XAGUSDc)
+(cd "$release" && bash deploy/run-shadow.sh --commodity-candidate XAGUSDc US30c US500c USTECc AUDUSDc USDCADc EURJPYc GBPJPYc)
 ln -sfn "$release" "$base/current"
 sudo install -m 644 "$release/deploy/sal-trade-shadow@.service" /etc/systemd/system/
 sudo systemctl daemon-reload
@@ -44,10 +45,10 @@ Ganti `COMMIT` dengan hash rilis. Untuk VPS ini, launcher memakai `~/.wine-mt5`,
 
 - Periksa jurnal shadow untuk `WAIT_RETEST`, `HTF_MISMATCH`, dan `RETEST_DATA`. Ketiganya menunjukkan alasan berbeda saat belum ada pemicu M5.
 - Bandingkan `m15_signals.csv` dan `retest_signals.csv` setelah beberapa sesi dengan simbol dan jam yang sama. Bandingkan jumlah setup dan hasil 240 menit di berkas `*_outcomes.csv`. Spread memakai quote saat scan, dan hasil ini belum termasuk keputusan AI, batas lot/portofolio, komisi, trailing atau dampak order riil.
-- XAGUSDc memakai aturan M15 dan dicatat terpisah di `commodity_m15_checks.csv`. Setiap setup mencatat risiko lot minimum dari kalkulator MT5, ekuitas, RR setelah cadangan biaya, dan alasan saat tertahan. Cadangan memakai komisi dan slippage yang pernah diamati serta swap dari spesifikasi broker saat scan. Jurnal `commodity_m15_signals.csv` dan `commodity_m15_outcomes.csv` hanya menerima setup yang lolos batas risiko minimum dan kapasitas saat diamati. Hasil R tetap berdasarkan sentuhan harga. Uji ini belum mencakup trailing, perhitungan penuh portofolio harian atau keputusan AI.
+- Kandidat non-watched (seperti `XAGUSDc`, `US30c`, `US500c`, `USTECc`, dan FX majors/crosses) memakai aturan M15 dan dicatat terpisah di `commodity_m15_checks.csv` sepanjang bar M15 aktif (memakai `OBSERVED_COST_PROFILE["default"]` bila belum ada profil biaya khusus). Setiap setup mencatat risiko lot minimum dari kalkulator MT5, ekuitas, RR setelah cadangan biaya, dan alasan saat tertahan. Jurnal `commodity_m15_signals.csv` dan `commodity_m15_outcomes.csv` hanya menerima setup yang lolos batas risiko minimum dan kapasitas saat diamati.
 - Cek `~/sal-trade/sal_trade/signal_decisions.csv` untuk penyebab entry produksi. Kelompokkan per `decision_id` dan gunakan keputusan terakhir untuk menghindari penghitungan berulang saat AI masih diproses. Gunakan baris `ENTRY` dari `trade_snapshots.csv` untuk menghitung entry riil.
-- `PRICE_DRIFT` berarti harga telah bergeser di luar batas yang diizinkan dan preflight membatalkan entry. Rilis kandidat mencatat kasus ini sebagai `REJECTED_PREFLIGHT`, sehingga peluang yang kedaluwarsa tidak memicu jeda kegagalan broker.
-- Cek `ai_call_budget.json` untuk jumlah panggilan dan biaya tercatat. Profil kandidat memakai ambang Rp80 per hari UTC. Produksi lama masih memakai konfigurasi sendiri. Permintaan paralel yang sedang berjalan dan respons tanpa rincian biaya dapat membuat jumlah aktual berbeda. Cocokkan dengan pemakaian di NusaGate dan perhitungkan klien lain yang memakai saldo sama.
+- `PRICE_DRIFT` berarti harga telah bergeser di luar batas yang diizinkan dan preflight membatalkan entry sebagai `REJECTED_PREFLIGHT`, sehingga peluang yang kedaluwarsa tidak memicu jeda kegagalan broker.
+- Cek `ai_call_budget.json` untuk jumlah panggilan dan biaya tercatat. Profil produksi memakai batas **Rp150 per hari UTC** (`max_daily_cost_idr: 150.0`). Cache makro menyertakan `time` dan `setup_type` agar keputusan dari candle M15 sebelumnya tidak terbawa ulang. Cocokkan pemakaian aktual di NusaGate dan perhitungkan klien lain yang memakai kunci API sama.
 - `~/logs/bot.log`, `error.log`, serta `journalctl -u sal-trade-bot` memberi konteks restart layanan, jaringan, dan Telegram. Telegram hanya menerima perintah dan tombol dari chat dan pemilik yang dikonfigurasi. Konfirmasi reset penuh pada rilis kandidat berlaku dua menit dan hanya sekali.
 
 ## 4. Pergantian produksi

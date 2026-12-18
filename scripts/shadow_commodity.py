@@ -36,7 +36,7 @@ class CommodityAudit:
         self.checked.add((report["symbol"], report["candle_time"]))
 
 
-def minimum_lot_check(feed, config, symbol, setup, now):
+def minimum_lot_check(feed, config, symbol, setup, now, *, allow_default_costs=False):
     """Read-only estimate in USC using the broker's live contract specification."""
     import MetaTrader5 as mt5
 
@@ -61,7 +61,9 @@ def minimum_lot_check(feed, config, symbol, setup, now):
     report = {"equity_usc": equity, "risk_cap_usc": cap, "minimum_lot": volume}
     observed = OBSERVED_COST_PROFILE["symbols"].get(symbol)
     if observed is None:
-        return "COSTS_UNAVAILABLE", report
+        if not allow_default_costs:
+            return "COSTS_UNAVAILABLE", report
+        observed = OBSERVED_COST_PROFILE["default"]
     swap = current_swap_reserve(mt5, resolved, info, mt5.symbol_info_tick(resolved), now=now.timestamp())
     if not swap["available"]:
         return "COSTS_UNAVAILABLE", report

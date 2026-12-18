@@ -1380,5 +1380,211 @@ class LineByLineAuditFixTests(unittest.TestCase):
             self.assertEqual(bot.send_document.call_args.args[0], log_path)
 
 
+class LiveM15UpgradedAITests(unittest.TestCase):
+    def _trending_m15_df(self, count: int = 250):
+        idx = pd.date_range("2026-12-15 00:00:00+00:00", periods=count, freq="15min")
+        deltas = np.array([0.00022 if i % 2 == 1 else -0.00014 for i in range(count)])
+        closes = 1.0800 + np.cumsum(deltas)
+        opens = np.concatenate([[1.0800], closes[:-1]])
+        highs = np.maximum(opens, closes) + 0.00012
+        lows = np.minimum(opens, closes) - 0.00010
+        vols = np.full(count, 100.0)
+        vols[-1] = 220.0
+        return pd.DataFrame({
+            "date": idx,
+            "open": opens,
+            "high": highs,
+            "low": lows,
+            "close": closes,
+            "volume": vols,
+        })
+
+    def test_m15_setup_enriches_ai_context_and_routes_m15_prompt(self):
+        cfg = json.loads((Path(__file__).resolve().parents[1] / "sal_trade" / "config.json").read_text())
+        cfg["quant_trend"]["retest_enabled"] = False
+        cfg["ai_filter"]["enabled"] = True
+        cfg["ai_filter"]["openai"]["enabled"] = True
+
+        df_m15 = self._trending_m15_df(250)
+        df_1h = self._trending_m15_df(250)
+        captured_ctx = {}
+
+        def fake_eval(ctx, _cfg):
+            captured_ctx.update(ctx)
+            return {
+                "enabled": True, "provider": "openai", "mode": "live", "approved": True,
+                "confidence": 82.0, "confidence_raw": 82.0, "quality": "A",
+                "risk_pct": 1.5, "sl_atr_mult": 2.0, "tp_rr": 2.0,
+                "reason": "Tren 1h searah, RVOL 2.2x kuat",
+            }
+
+        res = strategy.evaluate_quant_trend_setup(
+            "EURUSDc",
+            df_m15,
+            spread_price=0.00012,
+            digits=5,
+            multi_tf_dfs={"1h": df_1h},
+            config=cfg,
+            query_broker=False,
+            run_ai_filter=True,
+            ai_evaluator=fake_eval,
+        )
+        self.assertTrue(res["has_setup"], msg=res)
+        self.assertEqual(captured_ctx.get("setup_type"), "m15_quant_trend")
+        self.assertIn("m15_candle", captured_ctx)
+        for key in (
+            "body_atr",
+            "directional_body_atr",
+            "adverse_wick_atr",
+            "support_wick_atr",
+            "extension_from_ema_fast_atr",
+            "ema_separation_atr",
+        ):
+            self.assertIn(key, captured_ctx["m15_candle"])
+        self.assertIn("spread_to_base_sl", captured_ctx)
+
+        captured_payload = {}
+
+        def requester(_url, payload, _headers, _timeout):
+            captured_payload.update(payload)
+            return {
+                "choices": [{
+                    "message": {
+                        "content": json.dumps({
+                            "approve": True,
+                            "confidence": 85,
+                            "quality": "A",
+                            "risk_pct": 1.5,
+                            "sl_atr_mult": 2.0,
+                            "tp_rr": 2.0,
+                            "reason": "Tren H1 searah, RVOL kuat, spread rendah",
+                        })
+                    }
+                }]
+            }
+
+        ai_cfg = {
+            "ai_filter": {
+                "enabled": True,
+                "provider": "openai",
+                "openai": {
+                    "enabled": True,
+                    "api_key": "test-key",
+                    "model": "deepseek-v4.1-flash",
+                    "min_confidence": 72.0,
+                    "reject_quality_c": True,
+                },
+            }
+        }
+        ai_filter._MACRO_CACHE.clear()
+        ai_filter.reset_daily_call_budget()
+        decision = ai_filter.evaluate_ai_filter(captured_ctx, ai_cfg, requester=requester)
+        self.assertTrue(decision["approved"])
+        self.assertEqual(captured_payload["messages"][0]["content"], ai_filter._M15_PROMPT)
+
+    def test_m15_approval_requires_explicit_quality_and_reason_and_caches_per_candle(self):
+        ai_cfg = {
+            "ai_filter": {
+                "enabled": True,
+                "provider": "openai",
+                "openai": {
+                    "enabled": True,
+                    "api_key": "test-key",
+                    "model": "deepseek-v4.1-flash",
+                    "min_confidence": 72.0,
+                    "reject_quality_c": True,
+                    "macro_cache_ttl_sec": 1800,
+                },
+            }
+        }
+        ctx = {
+            "symbol": "BTCUSDc",
+            "direction": "BUY",
+            "htf_bias": "BULLISH",
+            "time": "2026-12-18 11:00:00+00:00",
+            "setup_type": "m15_quant_trend",
+            "m15_candle": {"body_atr": 0.9},
+        }
+        for bad_body in (
+            {"approve": True, "confidence": 82, "reason": "Tren searah"},
+            {"approve": True, "confidence": 82, "quality": "A", "reason": ""},
+        ):
+            ai_filter._MACRO_CACHE.clear()
+            ai_filter.reset_daily_call_budget()
+            res = ai_filter.evaluate_ai_filter(
+                ctx,
+                ai_cfg,
+                requester=lambda *_args: {"choices": [{"message": {"content": json.dumps(bad_body)}}]},
+            )
+            self.assertFalse(res["approved"])
+            self.assertEqual(res["reason_code"], "AI_PROVIDER_ERROR")
+
+        calls = []
+
+        def valid_requester(_url, payload, _headers, _timeout):
+            calls.append(json.loads(payload["messages"][1]["content"])["time"])
+            return {
+                "choices": [{
+                    "message": {
+                        "content": json.dumps({
+                            "approve": False,
+                            "confidence": 60,
+                            "quality": "C",
+                            "reason": "Sumbu lawan besar di M15",
+                        })
+                    }
+                }]
+            }
+
+        ai_filter._MACRO_CACHE.clear()
+        ai_filter.reset_daily_call_budget()
+        r1 = ai_filter.evaluate_ai_filter(ctx, ai_cfg, requester=valid_requester)
+        r1_cached = ai_filter.evaluate_ai_filter(ctx, ai_cfg, requester=valid_requester)
+        r2_new_candle = ai_filter.evaluate_ai_filter(
+            dict(ctx, time="2026-12-18 11:15:00+00:00"), ai_cfg, requester=valid_requester
+        )
+        self.assertEqual(r1["mode"], "live")
+        self.assertEqual(r1_cached["mode"], "live_cached")
+        self.assertTrue(r1_cached["cache_hit"])
+        self.assertEqual(r2_new_candle["mode"], "live")
+        self.assertEqual(calls, ["2026-12-18 11:00:00+00:00", "2026-12-18 11:15:00+00:00"])
+
+    def test_ai_worker_has_completed_futures_and_cluster_mappings(self):
+        import threading
+
+        self.assertEqual(engine.get_symbol_cluster("US30c"), "INDICES")
+        self.assertEqual(engine.get_symbol_cluster("US500c"), "INDICES")
+        self.assertEqual(engine.get_symbol_cluster("USTECc"), "INDICES")
+        self.assertEqual(engine.get_symbol_cluster("USDCHFc"), "USD_MAJORS")
+        self.assertEqual(engine.get_symbol_cluster("NZDUSDc"), "USD_MAJORS")
+        self.assertEqual(engine.get_symbol_cluster("XAGUSDc"), "METALS")
+
+        release = threading.Event()
+        worker = engine._AIWorker()
+        try:
+            def slow_eval(_ctx, _cfg):
+                release.wait(timeout=2.0)
+                return {"enabled": True, "approved": True, "status": "approved"}
+
+            with patch("sal_trade.ai_filter.evaluate_ai_filter", side_effect=slow_eval):
+                first = worker.evaluate(
+                    {"symbol": "EURUSDc", "time": "2026-12-18 11:00:00+00:00", "direction": "BUY"}, {}
+                )
+                self.assertEqual(first["reason_code"], "AI_PENDING")
+                self.assertFalse(worker.has_completed_futures())
+                release.set()
+                fut = next(iter(worker.futures.values()))
+                fut.result(timeout=2.0)
+                self.assertTrue(worker.has_completed_futures())
+                done = worker.evaluate(
+                    {"symbol": "EURUSDc", "time": "2026-12-18 11:00:00+00:00", "direction": "BUY"}, {}
+                )
+                self.assertTrue(done["approved"])
+                self.assertFalse(worker.has_completed_futures())
+        finally:
+            release.set()
+            worker.pool.shutdown(wait=True)
+
+
 if __name__ == "__main__":
     unittest.main()

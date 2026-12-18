@@ -378,9 +378,11 @@ def get_symbol_cluster(sym: str) -> str:
         return "METALS"
     elif "OIL" in s:
         return "ENERGY"
+    elif any(idx in s for idx in ("US30", "US500", "USTEC", "NAS100", "SPX")):
+        return "INDICES"
     elif "JPY" in s:
         return "JPY_CROSS"
-    elif any(m in s for m in ["EURUSD", "GBPUSD", "AUDUSD", "USDCAD"]):
+    elif any(m in s for m in ["EURUSD", "GBPUSD", "AUDUSD", "USDCAD", "USDCHF", "NZDUSD"]):
         return "USD_MAJORS"
     return "OTHER"
 
@@ -676,7 +678,7 @@ def manage_active_positions_and_exits(bot: TelegramBot):
                         if partial_cfg.get("move_sl_to_bep", True):
                             res_bep_tp1 = modify_position_bep(ticket)
                             if res_bep_tp1.get("success"):
-                                sl = res_bep_tp1["new_sl"]
+                                sl = res_bep_tp1.get("new_sl", sl)
                                 p["sl"] = sl
                                 mem["last_sl"] = sl
                                 mem.pop("tp1_bep_pending", None)
@@ -712,7 +714,7 @@ def manage_active_positions_and_exits(bot: TelegramBot):
                         if partial_cfg.get("move_sl_to_bep", True):
                             res_bep_ab = modify_position_bep(ticket)
                             if res_bep_ab.get("success"):
-                                sl = res_bep_ab["new_sl"]
+                                sl = res_bep_ab.get("new_sl", sl)
                                 p["sl"] = sl
                                 mem["last_sl"] = sl
                                 mem.pop("tp1_bep_pending", None)
@@ -729,7 +731,7 @@ def manage_active_positions_and_exits(bot: TelegramBot):
                 else:
                     res_bep_retry = modify_position_bep(ticket)
                     if res_bep_retry.get("success"):
-                        sl = res_bep_retry["new_sl"]
+                        sl = res_bep_retry.get("new_sl", sl)
                         p["sl"] = sl
                         mem["last_sl"] = sl
                         mem.pop("tp1_bep_pending", None)
@@ -861,6 +863,9 @@ class _AIWorker:
     def __init__(self):
         self.pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="entry-ai")
         self.futures: Dict[tuple, Any] = {}
+
+    def has_completed_futures(self) -> bool:
+        return any(fut.done() for fut in self.futures.values())
 
     def evaluate(self, context, config):
         from sal_trade.ai_filter import evaluate_ai_filter
@@ -1862,8 +1867,8 @@ def handle_check_buy_command(bot: TelegramBot):
                 last_e_meta = f" · Scan {age_sec}s lalu"
             ai_badge = ""
             if (last_c and last_c.get("ai_status") and last_c["ai_status"] != "not_checked"
-                    and (not retest.enabled(cfg) or (last_c.get("time"), last_c.get("trigger_time"))
-                         == (setup.get("time"), setup.get("trigger_time")))):
+                    and (last_c.get("time"), last_c.get("trigger_time"))
+                    == (setup.get("time"), setup.get("trigger_time"))):
                 ai_badge = f" · AI `{_safe_tg_text(last_c['ai_status'])}`"
             rvol_short_txt = "N/A" if qm["rvol_text"] == "N/A" else f"{float(qm['rvol']):.2f}x"
             rvol_frag = f"RVOL `{rvol_short_txt}`"
@@ -2485,9 +2490,11 @@ def _run_engine_daemon():
             except Exception as ai_pos_err:
                 report("engine.ai_position_review", ai_pos_err)
 
-            # 3. Periodic market scan (default 30s)
+            # 3. Periodic market scan (default 30s) or prompt AI-result collection
             scan_interval = int(cfg.get("scan_interval_sec", 30))
-            if cur_time - last_scan_time >= scan_interval:
+            if cur_time - last_scan_time >= scan_interval or (
+                ai_worker.has_completed_futures() and cur_time - last_scan_time >= 1.0
+            ):
                 last_scan_time = cur_time
                 try:
                     scan_markets_and_execute(bot, ai_worker=ai_worker)

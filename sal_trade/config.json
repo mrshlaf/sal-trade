@@ -45,7 +45,7 @@
   "bep_enabled": false,
   "bep_trigger_r": 99.0,
   "quant_trend": {
-    "retest_enabled": true,
+    "retest_enabled": false,
     "ema_fast": 20,
     "ema_slow": 50,
     "rsi_period": 14,
@@ -67,7 +67,7 @@
       "model": "deepseek-v4.1-flash",
       "max_tokens": 350,
       "max_daily_calls": 500,
-      "max_daily_cost_idr": 80.0,
+      "max_daily_cost_idr": 150.0,
       "macro_cache_ttl_sec": 1800,
       "min_confidence": 72.0,
       "reject_quality_c": true,
@@ -141,7 +141,7 @@
     "risk_pct": 1.5,
     "min_risk_usc": 2.0,
     "max_risk_usc": 22.0,
-    "hard_risk_pct_cap": true,
+    "hard_risk_pct_cap": false,
     "risk_tiering_enabled": false
   },
   "fixed_lots": {

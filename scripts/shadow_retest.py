@@ -64,17 +64,19 @@ def record_setup(log, symbol, setup_time, setup, quote, config, label, *, lot=No
         log.last[symbol] = setup_time
 
 
-def compare_commodity(feed, symbol, config, bars, quote, now, log, audit):
+def compare_commodity(feed, symbol, config, bars, quote, now, log, audit, *, allow_default_costs=False):
     if bars is None or bars.empty or not quote:
         return {"commodity_m15": "DATA_UNAVAILABLE"}
     stamp = str(bars["date"].iloc[-1])
     setup_time = pd.to_datetime(stamp, utc=True) + pd.Timedelta(minutes=15)
-    if now.floor("5min") != setup_time or (symbol, stamp) in audit.checked:
+    if now.floor("15min") != setup_time or (symbol, stamp) in audit.checked:
         return {}
     setup = shadow_setup(symbol, config, bars, {}, quote, now, use_retest=False, broker_specs=True)
     if not setup["has_setup"]:
         return {"commodity_m15": setup["reason_code"]}
-    status, checks = minimum_lot_check(feed, config, symbol, setup, now)
+    status, checks = minimum_lot_check(
+        feed, config, symbol, setup, now, allow_default_costs=allow_default_costs
+    )
     if status == "SHADOW_ELIGIBLE" and log.last.get(symbol) != setup_time:
         record_setup(log, symbol, setup_time, setup, quote, config, "commodity_m15", lot=checks["minimum_lot"])
         if log.last.get(symbol) != setup_time:
@@ -111,16 +113,23 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--watch", action="store_true", help="Repeat until interrupted. Default: one scan.")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "research_reports" / "shadow_retest")
-    parser.add_argument("--commodity-candidate", choices=("XAGUSDc",), help="Screen silver separately on M15.")
+    parser.add_argument(
+        "--commodity-candidate",
+        nargs="+",
+        default=[],
+        help="Screen one or more non-watched symbols separately on M15 (e.g. XAGUSDc US30c AUDUSDc).",
+    )
     args = parser.parse_args(argv)
     from sal_trade import mt5_client as feed
 
     config = feed.load_config()
     if config.get("strategy_mode") != "quant_trend" or config.get("timeframe") != "15m":
         parser.error("Quant Trend M15 required")
-    if args.commodity_candidate and (args.commodity_candidate in config["watched_symbols"]
-                                    or args.commodity_candidate not in OBSERVED_COST_PROFILE["symbols"]):
-        parser.error("Commodity candidate must be outside the watched set and have a shadow cost profile")
+    candidates = list(dict.fromkeys(args.commodity_candidate or []))
+    watched = set(config["watched_symbols"])
+    if any(sym in watched for sym in candidates):
+        parser.error("Commodity candidates must be outside watched_symbols")
+    candidate_set = set(candidates)
     settings = config.get("signal_logging") or {}
     horizon = int(settings.get("horizon_minutes", 240))
     checkpoint = min(horizon, int(settings.get("checkpoint_minutes", 60)))
@@ -129,20 +138,22 @@ def main(argv=None):
     with single_instance(folder / "shadow.lock"):
         logs = recorders(folder)
         symbols = list(config["watched_symbols"])
-        if args.commodity_candidate:
-            symbols.append(args.commodity_candidate)
+        if candidates:
+            symbols.extend(candidates)
             commodity = ShadowLog(folder, "commodity_m15")
             audit = CommodityAudit(folder)
-            print(f"Commodity shadow active for {args.commodity_candidate} on M15", flush=True)
+            print(f"Commodity shadow active for {', '.join(candidates)} on M15", flush=True)
         last_status = {}
         while True:
             for symbol in symbols:
                 if feed.is_market_open(symbol):
                     bars = feed.get_ohlcv(symbol, timeframe="15m", count=retest.HISTORY, closed_only=True)
                     quote = feed.get_current_quote(symbol)
-                    if symbol == args.commodity_candidate:
+                    if symbol in candidate_set:
                         now = pd.Timestamp.now(tz="UTC")
-                        result = compare_commodity(feed, symbol, config, bars, quote, now, commodity, audit)
+                        result = compare_commodity(
+                            feed, symbol, config, bars, quote, now, commodity, audit, allow_default_costs=True
+                        )
                     else:
                         frames = {
                             tf: feed.get_ohlcv(symbol, timeframe=tf, count=retest.HISTORY, closed_only=True)
@@ -159,7 +170,7 @@ def main(argv=None):
                     last_status[symbol] = status
             for log in logs.values():
                 log.process_due(feed.get_closed_bars_range, horizon_min=horizon, checkpoint_min=checkpoint)
-            if args.commodity_candidate:
+            if candidates:
                 commodity.process_due(feed.get_closed_bars_range, horizon_min=horizon, checkpoint_min=checkpoint)
             if not args.watch:
                 break

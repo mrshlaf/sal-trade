@@ -27,6 +27,22 @@ _SYSTEM_PROMPT = (
     '"risk_pct":num,"sl_atr_mult":num,"tp_rr":num,"reason":concise_under_16_words}'
 )
 
+_M15_PROMPT = (
+    "Review one closed-candle Quant Trend M15 setup in the given BUY or SELL direction. "
+    "Use supplied data only: htf_regimes (5m, 1h), htf_bias, trend_strength, fast/slow EMA, ADX, RSI, "
+    "volume_ratio, m15_candle (body, adverse/support wick, extension from fast EMA in ATR units), "
+    "and spread_to_base_sl. Weigh the strongest reason to pass against the strongest reason to skip. "
+    "Treat stretched extension from fast EMA, heavy adverse rejection wick, weak ADX/RVOL, opposing 1h bias, "
+    "or costly spread as concrete risks. Reject when evidence is weak or conflicting. "
+    "Grade A for strong multi-TF and momentum support, B for adequate support, C for rejection. "
+    "Confidence is a setup assessment (0-100), never a win probability. "
+    "Keep risk_pct within maximum_risk_pct. Keep base SL/TP unless metrics justify a change.\n"
+    "Reply strictly with one JSON object:\n"
+    '{"approve":bool,"confidence":0-100,"quality":"A"|"B"|"C",'
+    '"risk_pct":num,"sl_atr_mult":num,"tp_rr":num,'
+    '"reason":at_most_16_Indonesian_words_citing_deciding_metric}'
+)
+
 _RETEST_PROMPT = (
     "Review one closed-candle Quant Trend retest in the given BUY or SELL direction. "
     "H4 and M30 describe trend direction. M15 describes setup quality. "
@@ -355,14 +371,18 @@ def evaluate_ai_filter(
 
     macro_ttl = float(settings.get("macro_cache_ttl_sec", 0.0) or 0.0)
     macro_key = None
-    # A previous candle's macro decision cannot approve a new retest.
-    if macro_ttl > 0 and not (context or {}).get("trigger_time"):
-        ctx = context or {}
+    ctx = context or {}
+    is_retest = bool(ctx.get("trigger_time"))
+    is_m15_setup = ctx.get("setup_type") == "m15_quant_trend" or isinstance(ctx.get("m15_candle"), dict)
+    # A previous candle's decision must never silently approve or reject a newer candle.
+    if macro_ttl > 0 and not is_retest:
         macro_key = (
             str(settings["model"]),
             str(ctx.get("symbol") or ""),
             str(ctx.get("direction") or "").upper(),
             str(ctx.get("htf_bias") or "").upper(),
+            str(ctx.get("time") or ""),
+            str(ctx.get("setup_type") or ""),
         )
         with _BUDGET_LOCK:
             cached_item = _MACRO_CACHE.get(macro_key)
@@ -409,14 +429,15 @@ def evaluate_ai_filter(
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
+    system_prompt = _RETEST_PROMPT if is_retest else (_M15_PROMPT if is_m15_setup else _SYSTEM_PROMPT)
     payload = {
         "model": settings["model"],
         "temperature": 0.1,
         "max_tokens": int(settings["max_tokens"]),
         "response_format": {"type": "json_object"},
         "messages": [
-            {"role": "system", "content": _RETEST_PROMPT if (context or {}).get("trigger_time") else _SYSTEM_PROMPT},
-            {"role": "user", "content": json.dumps(context or {}, default=str, separators=(",", ":"))},
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": json.dumps(ctx, default=str, separators=(",", ":"))},
         ],
     }
     model_lower = str(settings["model"] or "").lower()
@@ -448,9 +469,10 @@ def evaluate_ai_filter(
             raise ValueError("OpenAI approve field must be a JSON boolean")
         approved = approve_flag and confidence >= settings["min_confidence"]
 
+        require_explicit_meta = is_retest or is_m15_setup
         quality_raw = str(raw.get("quality") or "").strip().upper()
-        if approved and (context or {}).get("trigger_time") and quality_raw not in ("A", "B", "C"):
-            raise ValueError("AI retest approval requires an explicit quality grade")
+        if approved and require_explicit_meta and quality_raw not in ("A", "B", "C"):
+            raise ValueError("AI setup approval requires an explicit quality grade")
         quality = quality_raw if quality_raw in ("A", "B", "C") else ("B" if approved else "C")
         openai_raw_cfg = ai_cfg.get("openai") if isinstance(ai_cfg.get("openai"), dict) else {}
         reject_quality_c = bool(openai_raw_cfg.get("reject_quality_c", False))
@@ -460,8 +482,8 @@ def evaluate_ai_filter(
             quality_rejected = True
 
         raw_reason = str(raw.get("reason") or "").strip()
-        if approved and (context or {}).get("trigger_time") and not raw_reason:
-            raise ValueError("AI retest approval requires a reason")
+        if approved and require_explicit_meta and not raw_reason:
+            raise ValueError("AI setup approval requires a reason")
         if not raw_reason:
             raw_reason = "Approved by OpenAI filter" if approved else "Rejected by OpenAI filter"
         reason = _redact_secret(raw_reason, api_key)
