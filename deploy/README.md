@@ -1,6 +1,7 @@
 # Operasi Sal-Trade di VPS Ubuntu
 
 Lihat [audit entry 18 Desember 2026](audit-entry-2026-12-18.md) untuk hasil pemeriksaan VPS sebelum retest berjalan.
+Lihat [uji perak dan AI retest](audit-commodity-ai-2026-12-18.md) untuk hasil rilis berikutnya.
 
 ## Layanan
 
@@ -37,7 +38,7 @@ systemctl status sal-trade-shadow@ubuntu.service --no-pager
 journalctl -u sal-trade-shadow@ubuntu.service -n 30 --no-pager
 ```
 
-Ganti `COMMIT` dengan hash rilis. Untuk VPS ini, launcher memakai `~/.wine-mt5`, display `:99` dan Python 3.12 di Wine. Jalankan smoke test ke direktori data sementara melalui `SAL_TRADE_SHADOW_DATA` ketika layanan shadow sedang berjalan agar tidak berebut lock. Simpan data runtime di `~/.local/share/sal-trade-shadow/data`. Untuk rollback, arahkan `current` ke rilis sebelumnya dan restart instance shadow. Produksi dapat diperiksa terpisah dengan `systemctl status sal-trade-bot`.
+Ganti `COMMIT` dengan hash rilis. Untuk VPS ini, launcher memakai `~/.wine-mt5`, display `:99` dan Python 3.12 di Wine. Jalankan smoke test ke direktori data sementara melalui `SAL_TRADE_SHADOW_DATA` ketika layanan shadow sedang berjalan agar tidak berebut lock. Simpan data runtime di `~/.local/share/sal-trade-shadow/data`. Untuk rollback, arahkan `current` ke rilis sebelumnya, pasang ulang unit dari rilis tersebut, jalankan `systemctl daemon-reload`, lalu restart instance shadow. Produksi dapat diperiksa terpisah dengan `systemctl status sal-trade-bot`.
 
 ## 3. Membaca hasil dan status entry
 
