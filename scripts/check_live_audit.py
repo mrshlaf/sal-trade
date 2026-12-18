@@ -10,6 +10,7 @@ from datetime import datetime, timezone, timedelta
 import pandas as pd
 
 from sal_trade.mt5_client import ensure_mt5_connected, get_ohlcv, get_multi_timeframe_ohlcv, load_config
+from sal_trade import retest
 from sal_trade.strategy import evaluate_market_setup, populate_indicators, calculate_multi_tf_matrix
 
 
@@ -90,10 +91,10 @@ def _run_diagnostic():
             continue
 
         if is_quant_trend:
-            multi_dfs = get_multi_timeframe_ohlcv(sym, timeframes=["5m", "1h"], closed_only=True)
+            multi_dfs = get_multi_timeframe_ohlcv(sym, timeframes=retest.timeframes(cfg), closed_only=True)
             setup = evaluate_market_setup(
                 sym, df, spread_price=spread, digits=digits,
-                multi_tf_dfs=multi_dfs, config=cfg, run_ai_filter=False,
+                multi_tf_dfs=multi_dfs, config=cfg, run_ai_filter=False, as_of=pd.Timestamp.now(tz="UTC"),
             )
             candle_time = pd.to_datetime(df["date"].iloc[-1])
             print(f"\n--- {sym} (Latest {tf.upper()} Bar: {candle_time.strftime('%Y-%m-%d %H:%M UTC')}, Spread: {spread:.{digits}f}) ---")
@@ -153,7 +154,7 @@ def _run_diagnostic():
         print(f"  RSI: {rsi:.1f} | Prev RSI: {float(prev['rsi']):.1f}")
         print(f"  Breakout Levels: High20={high20} (Need +{dist_to_high:.{digits}f} / +{high_diff_pct:.3f}% to break)")
         print(f"                   Low20={low20} (Need -{dist_to_low:.{digits}f} / -{low_diff_pct:.3f}% to break)")
-        print(f"  Multi-TF Matrix Confluence:")
+        print("  Multi-TF Matrix Confluence:")
         print(f"    - BUY Score:  {multi_buy['confluence_score_pct']:.1f}% (Passes: {multi_buy['passes_threshold']})")
         print(f"    - SELL Score: {multi_sell['confluence_score_pct']:.1f}% (Passes: {multi_sell['passes_threshold']})")
         print(f"  Final Evaluation Result: has_setup={setup.get('has_setup')} | reason: {setup.get('reason')}")

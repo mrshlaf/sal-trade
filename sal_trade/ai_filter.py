@@ -19,7 +19,8 @@ from sal_trade.runtime import atomic_json
 
 _SYSTEM_PROMPT = (
     "Crypto/Commodity/FX 2-tier Bull-vs-Bear Risk Manager. Weigh bull vs bear cases across "
-    "regime, trend_strength, fast/slow EMA, ADX, RSI, volume_ratio, HTF (5m/1h), and spread/ATR. "
+    "regime, trend_strength, fast/slow EMA, ADX, RSI, volume_ratio, supplied timeframes, and spread/ATR. "
+    "For retest_m5, close is the M5 reaction price, m15_close is the setup price and the trends are H4/M30. "
     "Scale risk_pct strictly by conviction (Quality A: high, B: moderate, C: minimal). "
     "Reply strictly with one JSON object:\n"
     '{"approve":bool,"confidence":0-100,"quality":"A"|"B"|"C",'
@@ -340,7 +341,8 @@ def evaluate_ai_filter(
 
     macro_ttl = float(settings.get("macro_cache_ttl_sec", 0.0) or 0.0)
     macro_key = None
-    if macro_ttl > 0:
+    # A previous candle's macro decision cannot approve a new retest.
+    if macro_ttl > 0 and not (context or {}).get("trigger_time"):
         ctx = context or {}
         macro_key = (
             str(settings["model"]),
@@ -433,6 +435,8 @@ def evaluate_ai_filter(
         approved = approve_flag and confidence >= settings["min_confidence"]
 
         quality_raw = str(raw.get("quality") or "").strip().upper()
+        if approved and (context or {}).get("trigger_time") and quality_raw not in ("A", "B", "C"):
+            raise ValueError("AI retest approval requires an explicit quality grade")
         quality = quality_raw if quality_raw in ("A", "B", "C") else ("B" if approved else "C")
         openai_raw_cfg = ai_cfg.get("openai") if isinstance(ai_cfg.get("openai"), dict) else {}
         reject_quality_c = bool(openai_raw_cfg.get("reject_quality_c", False))

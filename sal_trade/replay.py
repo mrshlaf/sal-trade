@@ -12,10 +12,8 @@ import time
 import numpy as np
 import pandas as pd
 
-from sal_trade import strategy
-from sal_trade.ft_strategy import (
-    calculate_stepped_custom_stoploss, min_roi_reached, get_strategy_adapter
-)
+from sal_trade import retest, strategy
+from sal_trade.ft_strategy import get_strategy_adapter
 from sal_trade.trade_costs import estimate_trade_costs
 
 
@@ -339,8 +337,11 @@ def replay(candles, spec, config, *, start=None, end=None, monte_carlo_replays=2
     """
     spec.validate()
     quant_trend = str(config.get("strategy_mode", "")).lower() == "quant_trend"
+    use_retest = quant_trend and retest.enabled(config)
     decision_tf = str(config.get("timeframe", "15m" if quant_trend else "1m")).lower()
     if quant_trend:
+        if use_retest and spec.base_minutes not in (1, 5):
+            raise ValueError("M5 retest requires 1m or 5m source candles")
         if decision_tf != "15m" or spec.base_minutes not in (1, 5, 15):
             raise ValueError("Quant Trend replay uses 1m, 5m or 15m source candles and a 15m decision timeframe")
     elif decision_tf != BASE_TF_LABELS[spec.base_minutes]:
@@ -363,7 +364,6 @@ def replay(candles, spec, config, *, start=None, end=None, monte_carlo_replays=2
     end = pd.Timestamp(end) if end is not None else candles["date"].iloc[-1] + pd.Timedelta(minutes=spec.base_minutes)
     if start.tzinfo is None or end.tzinfo is None or end <= start:
         raise ValueError("Replay start/end require timezone-aware ordered boundaries")
-    unit = spec.volume * spec.money_per_price_unit_per_lot
     slippage = costs["slippage_points"] * spec.point
     fixed_cost = costs["total_fixed_usc"]
     fixed_cost_per_lot = fixed_cost / spec.volume if spec.volume > 0 else 0.0
@@ -381,6 +381,7 @@ def replay(candles, spec, config, *, start=None, end=None, monte_carlo_replays=2
     tf_close_ns = {tf: (frame["date"] + pd.Timedelta(minutes=TF_MINUTES[tf])).to_numpy(dtype="datetime64[ns]")
                    for tf, frame in complete_tfs.items()}
     last_signal_candle = None
+    last_retest_slot = None
     partial_cfg = config.get("partial_take_profit", {}) if isinstance(config.get("partial_take_profit"), dict) else {}
     partial_enabled = bool(partial_cfg.get("enabled", False))
     partial_mode = str(partial_cfg.get("mode", "r_multiple") or "r_multiple").lower()
@@ -453,7 +454,7 @@ def replay(candles, spec, config, *, start=None, end=None, monte_carlo_replays=2
             return strategy.evaluate_quant_trend_setup(
                 spec.symbol, history, spread_price=spec.spread_price,
                 digits=spec.digits, multi_tf_dfs=matrix, config=config,
-                query_broker=False, run_ai_filter=False,
+                query_broker=False, run_ai_filter=False, as_of=candles["date"].iloc[i],
             )
         if setup_cache is None:
             return strategy.evaluate_market_setup(
@@ -509,6 +510,11 @@ def replay(candles, spec, config, *, start=None, end=None, monte_carlo_replays=2
                 if signal_end and (tf_close_ns["15m"][signal_end - 1] + np.timedelta64(15, "m") <= cutoff
                                    or tf_close_ns["15m"][signal_end - 1] == last_signal_candle):
                     history = history.iloc[:0]
+                elif signal_end and use_retest:
+                    slot = opened.floor("5min")
+                    if last_retest_slot == slot:
+                        history = history.iloc[:0]
+                    last_retest_slot = slot
                 elif signal_end:
                     last_signal_candle = tf_close_ns["15m"][signal_end - 1]
             else:
@@ -518,10 +524,13 @@ def replay(candles, spec, config, *, start=None, end=None, monte_carlo_replays=2
                 matrix = {}
                 for tf, frame in complete_tfs.items():
                     stop = int(np.searchsorted(tf_close_ns[tf], cutoff, side="right"))
-                    matrix[tf] = frame.iloc[max(0, stop - LIVE_TF_BARS[tf]):stop]
+                    count = retest.HISTORY if use_retest and tf in retest.timeframes(config) else LIVE_TF_BARS[tf]
+                    matrix[tf] = frame.iloc[max(0, stop - count):stop]
                 # Same threshold/config as the live engine (it previously fell back
                 # to the module default of 70% while live trades at config's 65%).
                 setup = evaluate(i, history, matrix)
+                if use_retest and setup.get("reason_code") not in ("WAIT_RETEST", "RETEST_DATA", "CANDLE_EXPIRED"):
+                    last_signal_candle = tf_close_ns["15m"][signal_end - 1]
                 if setup.get("has_setup"):
                     side = setup["direction"]
                     sign = 1 if side == "BUY" else -1
@@ -542,6 +551,8 @@ def replay(candles, spec, config, *, start=None, end=None, monte_carlo_replays=2
                     tp = _grid(setup["target_price"], spec, upward=side == "SELL")
                     signals.append({"time": opened.isoformat(), "direction": side,
                                     "signal_candle": history["date"].iloc[-1].isoformat(), "sl": sl, "tp": tp})
+                    if use_retest:
+                        signals[-1]["trigger_time"] = setup["trigger_time"]
                     if not (sl < entry < tp if side == "BUY" else tp < entry < sl):
                         reject("quote_crossed_stops")
                         continue

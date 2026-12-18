@@ -51,11 +51,20 @@ def dynamic_risk_cap(config, dyn_cfg):
     return min(nominal, dynamic)
 
 
+def equity_risk_cap(dyn_cfg, equity, requested_pct=None):
+    """Absolute cap for a strict profile, even below the nominal sizing floor."""
+    equity = float(equity)
+    ceiling = float(dyn_cfg.get("risk_pct"))
+    pct = ceiling if requested_pct is None else float(requested_pct)
+    if not all(math.isfinite(value) and value > 0 for value in (equity, ceiling, pct)):
+        raise ValueError("Invalid equity or risk percentage")
+    return equity * min(pct, ceiling) / 100
+
+
 def size_dynamic_volume(config, setup, equity, info, net_loss, *, available_budget_usc=None, max_volume=None):
     """Size against a broker lot grid and a linear net loss quote at a valid lot.
 
-    The risk percentage is a target. The broker minimum can exceed the target
-    when it still fits both hard limits: per-trade risk and available daily risk.
+    In strict mode the broker minimum must also fit the equity percentage.
     Updates setup["lot_sizing"] with the projected risk or reason for skipping.
     """
     details = {}
@@ -95,6 +104,9 @@ def size_dynamic_volume(config, setup, equity, info, net_loss, *, available_budg
         if not all(math.isfinite(v) and v > 0 for v in (risk_pct, min_risk, equity)):
             raise ValueError("Invalid equity or dynamic risk configuration")
         target_risk = min(hard_cap, max(min_risk, equity * risk_pct / 100))
+        if dyn_cfg.get("hard_risk_pct_cap"):
+            target_risk = min(target_risk, equity_risk_cap(dyn_cfg, equity, risk_pct))
+            hard_cap = target_risk
         details.update(risk_pct=risk_pct, target_risk_usc=target_risk, hard_cap_usc=hard_cap,
                        available_budget_usc=available_budget_usc)
         if isinstance(setup, dict):

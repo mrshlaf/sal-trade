@@ -2,9 +2,10 @@
 
 > **WAJIB BACA TERLEBIH DAHULU** sebelum menambah tes, mengubah mock, atau menjalankan pengujian di folder ini.
 
-Folder ini berisi **38 modul tes** yang memverifikasi seluruh logika Sal-Trade tanpa mengirim order nyata, tanpa mengubah config/secrets live, dan tanpa mengirim pesan Telegram sungguhan (semua I/O state diarahkan ke folder temporer).
+Runner offline menemukan modul `test_*.py` secara otomatis. Perintah uji tidak memerlukan order nyata atau pesan Telegram.
 
 ## Kelompok Pengujian
+- **Retest M5** — `test_mt5_retest.py` menguji arah H4/M30, waktu candle, validasi ulang M15, kedaluwarsa, AI, risiko, replay, Telegram dan pencatatan shadow.
 - **Keamanan, TLS & Kredensial:** `test_mt5_tls.py`, `test_mt5_credentials.py`, `test_mt5_launch_readiness.py`
 - **Biaya, Baseline & Risk Guardian:** `test_mt5_broker_costs.py`, `test_mt5_cost_setup.py`, `test_mt5_cost_estimation.py`, `test_mt5_swap_reserves.py`, `test_mt5_daily_baseline.py`, `test_mt5_daily_risk.py`, `test_mt5_risk_reporting.py`, `test_mt5_safety_recovery.py`
 - **Eksekusi Order & Anti-Duplikat:** `test_mt5_entry_execution.py`, `test_mt5_advanced_execution.py`, `test_mt5_audit_fixes.py`

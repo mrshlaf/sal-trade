@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional, Tuple
 import numpy as np
 import pandas as pd
+from sal_trade import retest
 from sal_trade.mt5_client import (
     load_config, ensure_mt5_connected, get_ohlcv, get_multi_timeframe_ohlcv,
     get_current_quote, get_open_positions, get_account_summary,
@@ -22,13 +23,8 @@ from sal_trade.strategy import (
     evaluate_market_setup, check_custom_exit, calculate_trailing_stop_level,
     calculate_chandelier_trailing_stop, calculate_atr
 )
-from sal_trade.ft_strategy import (
-    calculate_stepped_custom_stoploss, min_roi_reached, get_strategy_adapter
-)
-from sal_trade.risk_guardian import (
-    sync_risk_status, get_symbol_lot,
-    load_risk_state, save_risk_state, reset_daily_risk
-)
+from sal_trade.ft_strategy import get_strategy_adapter
+from sal_trade.risk_guardian import sync_risk_status, get_symbol_lot, load_risk_state
 from sal_trade.broker import (
     execute_order, modify_position_bep, modify_position_sl, reconcile_pending_entries,
     close_position_by_ticket, partial_close_position, emergency_lockdown
@@ -55,6 +51,7 @@ from sal_trade.protections import protection_status
 LAST_ALERTED = {}
 LAST_CLUSTER_ENTRY: Dict[str, float] = {}
 LAST_SCANNED_BAR: Dict[str, str] = {}
+LAST_RETEST_WAIT: Dict[str, Tuple[str, int]] = {}
 LAST_AI_RETRY_BAR: Dict[str, str] = {}
 LAST_ENTRY_DECISION: Dict[str, dict] = {}
 LAST_CANDLE_DECISION: Dict[str, dict] = {}
@@ -105,7 +102,8 @@ def capture_signal(symbol, df, multi_tf, quote, cfg, setup, decision, reason="",
             return
         close, atr = float(last["close"]), float(last["atr"])
         if setup.get("has_setup") and setup.get("stop_price"):
-            plan = {"sl_distance": abs(close - float(setup["stop_price"])), "stop_price": setup["stop_price"],
+            entry = float(setup.get("entry_price", close))
+            plan = {"entry_price": entry, "sl_distance": abs(entry - float(setup["stop_price"])), "stop_price": setup["stop_price"],
                     "target_price": setup["target_price"], "target_rr": setup.get("risk_reward_ratio")}
         else:
             plan = plan_stop_target(symbol, direction, setup_name, close, atr, quote["spread_price"],
@@ -115,8 +113,11 @@ def capture_signal(symbol, df, multi_tf, quote, cfg, setup, decision, reason="",
         from sal_trade.strategy import get_market_session
         tf_minutes_map = {"1m": 1, "5m": 5, "15m": 15, "30m": 30, "1h": 60, "4h": 240, "1d": 1440}
         bar_minutes = tf_minutes_map.get(str((cfg or {}).get("timeframe", "1m")).lower(), 1)
+        candle_time = df["date"].iloc[-1]
+        if setup.get("trigger_time"):
+            candle_time, bar_minutes = setup["trigger_time"], 5
         RECORDER.record(symbol=symbol, direction=direction, setup_name=setup_name,
-                        candle_time=df["date"].iloc[-1], decision=decision, reason=reason,
+                        candle_time=candle_time, decision=decision, reason=reason,
                         features=features, ticket=ticket, lot=lot, version=cfg.get("version", ""),
                         context=dict(context or {}, market_session=get_market_session()),
                         bar_minutes=bar_minutes)
@@ -171,6 +172,8 @@ def _ai_filter_status_text(cfg: dict) -> str:
 def _evaluate_quant_trend_offline(symbol: str, df: pd.DataFrame, quote: dict, multi_tf: dict, cfg: dict) -> dict:
     offline_cfg = dict(cfg, ai_filter={"openai": {"enabled": False}, "gemini": {"enabled": False}})
     kwargs = {"spread_price": quote["spread_price"], "digits": quote["digits"], "multi_tf_dfs": multi_tf, "config": offline_cfg}
+    if retest.enabled(cfg):
+        kwargs["as_of"] = pd.Timestamp.now(tz="UTC")
     sig_params = inspect.signature(evaluate_market_setup).parameters
     if "run_ai_filter" in sig_params and sig_params["run_ai_filter"].kind in (
         inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY
@@ -180,7 +183,7 @@ def _evaluate_quant_trend_offline(symbol: str, df: pd.DataFrame, quote: dict, mu
 
 
 def _quant_trend_metrics(df: pd.DataFrame, setup: dict, cfg: dict) -> dict:
-    from sal_trade.strategy import calculate_ema, calculate_rsi, populate_indicators
+    from sal_trade.strategy import calculate_ema, calculate_rsi
     qt_cfg = (cfg or {}).get("quant_trend") or {}
     ema_fast_p = int(qt_cfg.get("ema_fast", 20))
     ema_slow_p = int(qt_cfg.get("ema_slow", 50))
@@ -188,7 +191,8 @@ def _quant_trend_metrics(df: pd.DataFrame, setup: dict, cfg: dict) -> dict:
     atr_p = int(qt_cfg.get("atr_period", 14))
     min_ts = float(qt_cfg.get("min_trend_strength", 0.5))
 
-    close_val = float(setup.get("close") if setup.get("close") is not None else df["close"].iloc[-1])
+    setup_close = setup.get("m15_close", setup.get("close"))
+    close_val = float(setup_close if setup_close is not None else df["close"].iloc[-1])
     raw_ef = setup.get("ema_fast") if setup.get("ema_fast") is not None else (setup.get("ema_20") if ema_fast_p == 20 else None)
     raw_es = setup.get("ema_slow") if setup.get("ema_slow") is not None else (setup.get("ema_50") if ema_slow_p == 50 else None)
     ema_fast_val = float(raw_ef if raw_ef is not None else calculate_ema(df["close"], ema_fast_p).iloc[-1])
@@ -289,12 +293,15 @@ def _score_quant_trend_candidate(setup: dict, qm: dict, cfg: dict) -> dict:
     overall_score = max(75, raw_total) if tech_passed else min(raw_total, 74)
 
     rvol_label = f"{rvol_short}/{min_vol:.2f}x {'✅' if rvol_ok else '❌'}"
+    htf_check = f"HTF `{htf_bias}`"
+    if retest.enabled(cfg):
+        htf_check = "H4/M30 + retest M5 " + ("✅" if setup.get("trigger_time") else "⏳")
     checks_line = (
         f"TS `{ts_v:.2f}/{min_ts:.2f}` {'✅' if ts_ok else '❌'} · "
         f"RVOL `{rvol_label}` · "
         f"EMA {'✅' if ema_ok else '❌'} · "
         f"RSI `{rsi_v:.1f}` `{rsi_range}` {'✅' if rsi_ok else '❌'} · "
-        f"HTF `{htf_bias}`"
+        f"{htf_check}"
     )
     return {
         "overall_score": overall_score,
@@ -328,7 +335,7 @@ def shadow_skipped_symbol(symbol, cfg, tf, decision, reason, context):
                 capture_signal(symbol, df, multi_tf, quote, cfg, setup, decision, reason, context=context)
             return
         if cfg.get("strategy_mode") == "quant_trend":
-            multi_tf = get_multi_timeframe_ohlcv(symbol, timeframes=["5m", "1h"], closed_only=True)
+            multi_tf = get_multi_timeframe_ohlcv(symbol, timeframes=retest.timeframes(cfg), closed_only=True)
             setup = _evaluate_quant_trend_offline(symbol, df, quote, multi_tf, cfg)
             if setup.get("has_setup"):
                 capture_signal(symbol, df, multi_tf, quote, cfg, setup, decision, reason, context=context)
@@ -857,7 +864,7 @@ class _AIWorker:
 
     def evaluate(self, context, config):
         from sal_trade.ai_filter import evaluate_ai_filter
-        key = (context.get("symbol"), context.get("time"), context.get("direction"))
+        key = (context.get("symbol"), context.get("time"), context.get("direction"), context.get("trigger_time"))
         pending = {"enabled": True, "approved": False, "status": "pending",
                    "reason": "Menunggu konfirmasi AI", "reason_code": "AI_PENDING"}
         existing = self.futures.get(key)
@@ -891,6 +898,7 @@ def scan_markets_and_execute(bot: TelegramBot, *, ai_worker=None) -> List[Dict[s
 
     strategy_mode = cfg.get("strategy_mode", "legacy")
     quant = strategy_mode == "quant_trend"
+    use_retest = quant and retest.enabled(cfg)
 
     def observe(symbol, code, reason, *, stage="preflight", stamp=""):
         if quant:
@@ -1035,20 +1043,26 @@ def scan_markets_and_execute(bot: TelegramBot, *, ai_worker=None) -> List[Dict[s
                     multi_tf_dfs=multi_tf, config=cfg
                 )
             elif quant:
-                if ai_worker is not None:
+                if ai_worker is not None or use_retest:
                     bar = pd.to_datetime(bar_stamp, utc=True, errors="coerce")
                     tf_seconds = _bar_tf_seconds(tf, 900)
                     if pd.isna(bar) or not bar.timestamp() + tf_seconds <= now < bar.timestamp() + 2 * tf_seconds:
                         observe(s, "CANDLE_EXPIRED", "Candle tertutup terbaru belum tersedia", stamp=bar_stamp)
                         continue
-                if ENTRY_RETRY.get(s, (None,))[0] != bar_stamp:
+                slot = int(now // 300)
+                if use_retest and LAST_RETEST_WAIT.get(s) == (bar_stamp, slot):
+                    continue
+                retry_key = f"{bar_stamp}|{slot}" if use_retest else bar_stamp
+                if ENTRY_RETRY.get(s, (None,))[0] != retry_key:
                     ENTRY_RETRY.pop(s, None)
                 already_done, bar_stamp = _is_bar_already_processed(s, df, tf, now, magics, default_sec=900)
                 if already_done:
                     continue
-                multi_tf = get_multi_timeframe_ohlcv(s, timeframes=["5m", "1h"], closed_only=True)
+                multi_tf = get_multi_timeframe_ohlcv(s, timeframes=retest.timeframes(cfg), closed_only=True)
                 retry = ENTRY_RETRY.get(s)
                 options = {}
+                if use_retest:
+                    options["as_of"] = pd.Timestamp(now, unit="s", tz="UTC")
                 if retry:
                     options["ai_evaluator"] = lambda context: retry[1]
                 elif ai_worker is not None:
@@ -1114,6 +1128,14 @@ def scan_markets_and_execute(bot: TelegramBot, *, ai_worker=None) -> List[Dict[s
                     )
 
             if quant and bar_stamp:
+                if use_retest and setup.get("reason_code") in ("WAIT_RETEST", "RETEST_DATA", "CANDLE_EXPIRED"):
+                    code = setup["reason_code"]
+                    # A waiting M5 is not a terminal M15 decision. Retry missing data
+                    # on the next scan, but don't rescan a known non-trigger every 30s.
+                    if code == "WAIT_RETEST":
+                        LAST_RETEST_WAIT[s] = (bar_stamp, slot)
+                    decide(code, setup.get("reason"))
+                    continue
                 if ai_decision.get("status") == "pending":
                     decide("AI_PENDING", ai_decision.get("reason"))
                     continue
@@ -1145,7 +1167,7 @@ def scan_markets_and_execute(bot: TelegramBot, *, ai_worker=None) -> List[Dict[s
             def retry_order(reason):
                 if not quant or not bar_stamp or not ai_approved or s in ENTRY_RETRY:
                     return False
-                ENTRY_RETRY[s] = (bar_stamp, ai_decision)
+                ENTRY_RETRY[s] = (retry_key, ai_decision)
                 LAST_SCANNED_BAR.pop(s, None)
                 decide("ORDER_RETRY_PENDING", reason)
                 return True
@@ -1211,6 +1233,12 @@ def scan_markets_and_execute(bot: TelegramBot, *, ai_worker=None) -> List[Dict[s
                         bar = bar.tz_localize("UTC") if bar.tzinfo is None else bar.tz_convert("UTC")
                         setup["entry_signal"] = dict(time=bar_stamp, timeframe=tf, direction=setup["direction"],
                                                      expires_at=bar.timestamp() + 2 * _bar_tf_seconds(tf, 900))
+                        if use_retest:
+                            trigger = pd.to_datetime(setup.get("trigger_time"), utc=True, errors="coerce")
+                            if pd.isna(trigger) or not ai_approved or not trigger.timestamp() + 300 <= time.time() < trigger.timestamp() + 600:
+                                decide("CANDLE_EXPIRED", "Retest M5 kedaluwarsa atau belum disetujui AI")
+                                continue
+                            setup["entry_signal"].update(trigger_time=str(trigger), expires_at=trigger.timestamp() + 600)
                     exec_res = execute_order(
                         setup["symbol"], setup["direction"], lot,
                         setup["stop_price"], setup["target_price"],
@@ -1268,6 +1296,9 @@ def scan_markets_and_execute(bot: TelegramBot, *, ai_worker=None) -> List[Dict[s
                         if not quant:
                             log_signal_decision(setup, "REJECTED_RISK", exec_res.get("error"), lot=lot)
                         decide("REJECTED_RISK", exec_res.get("error"), lot=lot)
+                        notify_blocked(exec_res.get("error"))
+                    elif quant and setup["reason_code"] in ("PRICE_DRIFT", "CANDLE_EXPIRED", "RETEST_REQUIRED"):
+                        decide("REJECTED_PREFLIGHT", exec_res.get("error"), lot=lot)
                         notify_blocked(exec_res.get("error"))
                     else:
                         if not quant:
@@ -1429,7 +1460,7 @@ def handle_scan_command(bot: TelegramBot):
             continue
 
         if is_quant_trend:
-            multi_tf = get_multi_timeframe_ohlcv(s, timeframes=["5m", "1h"], closed_only=True)
+            multi_tf = get_multi_timeframe_ohlcv(s, timeframes=retest.timeframes(cfg), closed_only=True)
             setup = _evaluate_quant_trend_offline(s, df, quote, multi_tf, cfg)
             qm = _quant_trend_metrics(df, setup, cfg)
             digits = int(quote.get("digits", 2) or 2)
@@ -1566,10 +1597,11 @@ def handle_scan_command(bot: TelegramBot):
 
     auto_flag = bool(cfg.get("auto_execution", True))
     if is_quant_trend:
+        confirmation = "H4/M30 · retest M5 · " if retest.enabled(cfg) else ""
         footer = (
             f"{SEPARATOR}\n"
             f"ℹ️ Mode: *{'🟢 FULL-AUTO AKTIF' if auto_flag else '⏸️ MONITOR ONLY (OFF)'}* · Scan tiap {int(cfg.get('scan_interval_sec', 30))}s "
-            f"(Quant Trend {tf.upper()} EMA{qt_ef}/{qt_es} · {ai_status_str})."
+            f"(Quant Trend {tf.upper()} EMA{qt_ef}/{qt_es} · {confirmation}{ai_status_str})."
         )
     elif is_v4_swing:
         sd_cfg = cfg.get("swing_donchian") or {}
@@ -1589,7 +1621,7 @@ def handle_scan_command(bot: TelegramBot):
         )
     report_text = (
         summary_header("HASIL SCAN PASAR & TINGKAT KEMENANGAN")
-        + f"📊 *STATUS INDIKATOR & POSISI KOMODITAS*:\n"
+        + "📊 *STATUS INDIKATOR & POSISI KOMODITAS*:\n"
         + "\n\n".join(scan_blocks) + "\n"
         + footer
     )
@@ -1672,9 +1704,6 @@ def handle_check_buy_command(bot: TelegramBot):
     sd_cfg = cfg.get("swing_donchian") or {}
     dc_period = int(sd_cfg.get("channel_period", 40))
     qt_cfg = cfg.get("quant_trend") or {}
-    qt_ef = int(qt_cfg.get("ema_fast", 20))
-    qt_es = int(qt_cfg.get("ema_slow", 50))
-    ai_status_str = _ai_filter_status_text(cfg)
     loss_cooldown = int(cfg.get("loss_cooldown_sec", 900))
     recent_losses = get_recent_loss_closes(magics, lookback_sec=max(loss_cooldown, 60)) if loss_cooldown > 0 else {}
     now = time.time()
@@ -1798,22 +1827,22 @@ def handle_check_buy_command(bot: TelegramBot):
             continue
 
         if is_quant_trend:
-            multi_tf = get_multi_timeframe_ohlcv(s, timeframes=["5m", "1h"], closed_only=True)
+            multi_tf = get_multi_timeframe_ohlcv(s, timeframes=retest.timeframes(cfg), closed_only=True)
             setup = _evaluate_quant_trend_offline(s, df, quote, multi_tf, cfg)
             qm = _quant_trend_metrics(df, setup, cfg)
             sc = _score_quant_trend_candidate(setup, qm, cfg)
-            digits = int(quote.get("digits", 2) or 2)
             reg_icon = "🟢" if qm["regime"] == "TRENDING" else "🟡"
-            score_val = sc["overall_score"]
-            min_score = sc["min_entry_score"]
-            score_icon = "🟢" if sc["technical_passed"] else ("🟡" if score_val >= 60 else "🔴")
-            req_line = f"`{score_val}/100` (Syarat ≥ `{min_score}`" + (f" + AI ≥ `{sc['ai_min_conf']:.0f}%`" if sc["ai_enabled"] else "") + ")"
+            if retest.enabled(cfg):
+                # The legacy display score is not an entry gate.
+                req_line = f"AI ≥ `{sc['ai_min_conf']:.0f}%`" if sc["ai_enabled"] else "AI nonaktif"
+            else:
+                score_val = sc["overall_score"]
+                min_score = sc["min_entry_score"]
+                score_icon = "🟢" if sc["technical_passed"] else ("🟡" if score_val >= 60 else "🔴")
+                req_line = f"{score_icon} *Skor* `{score_val}/100` (Syarat ≥ `{min_score}`" + (f" + AI ≥ `{sc['ai_min_conf']:.0f}%`" if sc["ai_enabled"] else "") + ")"
 
             last_c = LAST_CANDLE_DECISION.get(s)
             last_e = LAST_ENTRY_DECISION.get(s)
-            ai_note = ai_status_str
-            if last_c and last_c.get("ai_status"):
-                ai_note = f"{ai_status_str} · Terakhir: {last_c['ai_status']}"
 
             eff_blocker = gate_blocker
             if not eff_blocker and setup.get("has_setup") and same_cap > 0:
@@ -1822,7 +1851,9 @@ def handle_check_buy_command(bot: TelegramBot):
                     eff_blocker = f"Batas {same_cap} posisi searah {cand_eff} penuh ({counts[cand_eff]}/{same_cap})"
             if not eff_blocker and setup.get("has_setup") and len(open_pos) >= max_trades:
                 eff_blocker = f"Slot posisi penuh ({len(open_pos)}/{max_trades})"
-            if not eff_blocker and setup.get("has_setup") and last_e and str(last_e.get("decision") or "").startswith("REJECTED_AI"):
+            if (not eff_blocker and setup.get("has_setup") and last_e
+                    and last_e.get("time") == setup.get("time") and last_e.get("trigger_time") == setup.get("trigger_time")
+                    and str(last_e.get("decision") or "").startswith("REJECTED_AI")):
                 eff_blocker = str(last_e.get("reason") or "Ditolak AI Filter")
 
             last_e_meta = ""
@@ -1830,7 +1861,9 @@ def handle_check_buy_command(bot: TelegramBot):
                 age_sec = max(0, int(now - float(last_e.get("observed_at", now))))
                 last_e_meta = f" · Scan {age_sec}s lalu"
             ai_badge = ""
-            if last_c and last_c.get("ai_status") and last_c["ai_status"] != "not_checked":
+            if (last_c and last_c.get("ai_status") and last_c["ai_status"] != "not_checked"
+                    and (not retest.enabled(cfg) or (last_c.get("time"), last_c.get("trigger_time"))
+                         == (setup.get("time"), setup.get("trigger_time")))):
                 ai_badge = f" · AI `{_safe_tg_text(last_c['ai_status'])}`"
             rvol_short_txt = "N/A" if qm["rvol_text"] == "N/A" else f"{float(qm['rvol']):.2f}x"
             rvol_frag = f"RVOL `{rvol_short_txt}`"
@@ -1840,10 +1873,10 @@ def handle_check_buy_command(bot: TelegramBot):
                 sig_dir = setup.get("direction")
                 arrow = "🔵" if sig_dir == "BUY" else "🟡"
                 safe_blocker = _safe_tg_text(eff_blocker) if eff_blocker else ""
-                status_text = f"⏸️ `{safe_blocker}`" if safe_blocker else "🚀 `Siap eksekusi`"
+                status_text = f"⏸️ `{safe_blocker}`" if safe_blocker else "🔎 `Lolos teknikal · cek AI dan risiko`"
                 pair_blocks.append(
-                    f"• `{s}` {arrow} *{sig_dir}* | {score_icon} *Skor* {req_line}\n"
-                    f"  ├ {sc['checks_line']} · {rvol_frag}\n"
+                    f"• `{s}` {arrow} *{sig_dir}* | {req_line}\n"
+                    f"  ├ {sc['checks_line']}\n"
                     f"  └ {status_text}{ai_badge}{last_e_meta}"
                 )
             else:
@@ -1852,7 +1885,7 @@ def handle_check_buy_command(bot: TelegramBot):
                 if eff_blocker:
                     reason = f"{_safe_tg_text(eff_blocker)} ({reason})"
                 pair_blocks.append(
-                    f"• `{s}` ⏳ *HOLD ({side_label})* | {score_icon} *Skor* {req_line}\n"
+                    f"• `{s}` ⏳ *HOLD ({side_label})* | {req_line}\n"
                     f"  ├ {reg_icon} `{qm['regime']}` · {ts_str} · {rvol_frag}\n"
                     f"  ├ {sc['checks_line']}\n"
                     f"  └ ⏸️ `{reason}`{ai_badge}{last_e_meta}"
@@ -2298,9 +2331,9 @@ def _run_engine_daemon():
     bot.start_background_io()
     ensure_mt5_connected()
     acc = get_account_summary()
-    risk = sync_risk_status()
+    sync_risk_status()
 
-    print(f"🚀 Sal-Trade MT5 Engine Started (@saaaltrade_bot)")
+    print("🚀 Sal-Trade MT5 Engine Started (@saaaltrade_bot)")
     print(f"📊 Account: {acc.get('login')} ({acc.get('server')}) | Balance: {acc.get('balance')} USC")
 
     # Send Welcome / Online Notification to Telegram
@@ -2350,6 +2383,8 @@ def _run_engine_daemon():
             f"Quant Trend ({cfg.get('timeframe', '15m').upper()} EMA{int(qt_cfg.get('ema_fast', 20))}/{int(qt_cfg.get('ema_slow', 50))}, "
             f"SL {float(qt_cfg.get('sl_atr_mult', 5.0)):g}x ATR, TP {float(qt_cfg.get('tp_rr', 3.0)):g}R)"
         )
+        if retest.enabled(cfg):
+            strat_line += " · H4/M30 searah · Retest M5 EMA 8/21/55"
     elif is_v4_swing:
         strat_line = f"Donchian-{int(sd_cfg.get('channel_period', 40))} Breakout ({cfg.get('timeframe', '1h').upper()}) + D1 EMA{int(sd_cfg.get('d1_fast_ema', 20))}/{int(sd_cfg.get('d1_slow_ema', 50))}"
     else:

@@ -8,6 +8,7 @@ import json
 import math
 import time
 import socket
+import secrets
 import queue
 import threading
 import urllib.request
@@ -17,15 +18,15 @@ from sal_trade.tls import create_tls_context
 from sal_trade.cost_settings import cost_readiness
 from sal_trade.runtime import MT5DataError
 from datetime import datetime, timezone
-from typing import Dict, Any, Optional, List
+from typing import Any, Optional
 
 from sal_trade.mt5_client import (
     load_config, get_account_summary, get_open_positions,
-    get_current_quote, ensure_mt5_connected, get_today_deals_summary,
+    get_current_quote, get_today_deals_summary,
     get_day_deals_summary, get_multi_timeframe_ohlcv, bot_magics, idr_rate
 )
 from sal_trade.risk_guardian import (
-    load_risk_state, save_risk_state, sync_risk_status, reset_daily_risk
+    load_risk_state, sync_risk_status, reset_daily_risk
 )
 from sal_trade.broker import (
     close_position_by_ticket, modify_position_bep, emergency_lockdown
@@ -33,6 +34,7 @@ from sal_trade.broker import (
 from sal_trade.strategy import calculate_multi_tf_matrix
 
 SEPARATOR = "━━━━━━━━━━━━━━━━━━━━"
+RISK_RESET_CONFIRM_SEC = 120
 
 def get_runner_environment() -> str:
     user = os.environ.get("USERNAME", "").lower()
@@ -59,6 +61,7 @@ class TelegramBot:
         self._poll_thread = None
         self._send_thread = None
         self._upload_thread = None
+        self.pending_risk_reset = None
 
     def is_authorized(self, payload):
         message = payload.get("message", payload)
@@ -381,12 +384,16 @@ def format_executed_trade_card(setup: dict, exec_result: dict, risk_info: dict, 
                 f"• *Reason*     : {reason}\n"
                 f"{SEPARATOR}\n"
             )
+        retest_line = ""
+        if setup.get("trigger_time"):
+            retest_line = f"• *Retest M5* · H4/M30 searah · candle `{_safe_md_value(setup['trigger_time'])}`\n"
         return (
             f"{SEPARATOR}\n"
             + ai_section +
             f"🚀 *OPEN POSITION*\n"
             f"{SEPARATOR}\n"
             f"• *Pair*       : `{sym}`\n"
+            f"{retest_line}"
             f"• *Side*       : {arrow} *{side_label}*\n"
             f"• *Regime*     : `{regime}`\n"
             f"• *Quality*    : `{quality}`\n"
@@ -719,10 +726,16 @@ def handle_callback_query(bot: TelegramBot, cb: dict):
                                      f"• Kendala: `{len(errors)}`\n"
                                      f"• Kunci darurat aktif. Ketik /resume untuk membuka kembali.")
         return
-    if data in ("risk_reset_confirm", "risk_reset_cancel"):
+    reset_action, _, nonce = data.partition(":")
+    if reset_action in ("risk_reset_confirm", "risk_reset_cancel"):
+        pending = bot.pending_risk_reset
+        if not pending or nonce != pending[0] or time.monotonic() >= pending[1]:
+            bot.answer_callback(cb["id"], "Konfirmasi kedaluwarsa. Buka Reset Risk lagi.", show_alert=True)
+            return
+        bot.pending_risk_reset = None
         bot.answer_callback(cb["id"])
         msg_id = cb.get("message", {}).get("message_id")
-        if data == "risk_reset_cancel":
+        if reset_action == "risk_reset_cancel":
             if msg_id:
                 bot.edit_message(msg_id, "Reset penuh dibatalkan. Rugi harian tetap dihitung.")
             return
@@ -908,10 +921,12 @@ def handle_matrix_command(bot: TelegramBot):
         return
 
     if cfg.get("strategy_mode") == "quant_trend":
+        from sal_trade import retest
         from sal_trade.mt5_client import get_ohlcv
         from sal_trade.strategy import (
-            calculate_ema, calculate_rsi, calculate_atr, populate_indicators, evaluate_market_setup
+            calculate_ema, calculate_rsi, calculate_atr, evaluate_market_setup
         )
+        use_retest = retest.enabled(cfg)
         tf = cfg.get("timeframe", "15m")
         qt_cfg = cfg.get("quant_trend") or {}
         ema_fast_p = int(qt_cfg.get("ema_fast", 20))
@@ -936,14 +951,15 @@ def handle_matrix_command(bot: TelegramBot):
 
         for s in symbols:
             df = get_ohlcv(s, timeframe=tf, count=250, closed_only=True)
-            multi_tf = get_multi_timeframe_ohlcv(s, timeframes=["5m", "15m", "1h"], closed_only=True)
+            multi_tf = get_multi_timeframe_ohlcv(s, timeframes=retest.timeframes(cfg), closed_only=True)
             quote = get_current_quote(s)
             if df is None or getattr(df, "empty", False) or not quote:
                 matrix_lines.append(f"• `{s:<8}` : ⚠️ *Data belum tersedia*")
                 continue
             setup = evaluate_market_setup(
                 s, df, spread_price=quote["spread_price"], digits=quote["digits"],
-                multi_tf_dfs=multi_tf, config=offline_cfg, query_broker=False, run_ai_filter=False
+                multi_tf_dfs=multi_tf, config=offline_cfg, query_broker=False, run_ai_filter=False,
+                as_of=datetime.now(timezone.utc),
             )
             raw_ef = setup.get("ema_fast") if setup.get("ema_fast") is not None else (setup.get("ema_20") if ema_fast_p == 20 else None)
             raw_es = setup.get("ema_slow") if setup.get("ema_slow") is not None else (setup.get("ema_50") if ema_slow_p == 50 else None)
@@ -963,29 +979,39 @@ def handle_matrix_command(bot: TelegramBot):
             regime = _safe_md_value(setup.get("regime") or ("TRENDING" if ts_val >= min_ts else "SIDEWAYS"))
             reg_icon = "🟢" if regime == "TRENDING" else "🟡"
 
-            t5 = _ema_trend_tag((multi_tf or {}).get("5m"))
-            t15 = _ema_trend_tag((multi_tf or {}).get("15m") if (multi_tf or {}).get("15m") is not None else (df if tf == "15m" else None))
-            t1h = _ema_trend_tag((multi_tf or {}).get("1h"))
+            trend_frames = ("4h", "30m", "15m") if use_retest else ("5m", "15m", "1h")
+            trend_line = " · ".join(
+                f"`{name}` {_ema_trend_tag(df if name == '15m' else (multi_tf or {}).get(name))}"
+                for name in trend_frames
+            )
+            reaction = ""
+            if use_retest:
+                status = "Retest valid · perlu AI dan cek risiko" if setup.get("has_setup") else setup.get("reason", "Tunggu")
+                reaction = f"  ├ *M5* · {_safe_md_value(status)}\n"
             sig_tag = f" | 🚀 *{setup['direction']}*" if setup.get("has_setup") else ""
             matrix_lines.append(
                 f"• `{s:<8}` : {reg_icon} *Regime: {regime}*{sig_tag}\n"
-                f"  ├ *EMA{ema_fast_p}/{ema_slow_p}* : `5m` {t5} · `15m` {t15} · `1h` {t1h}\n"
+                f"  ├ *EMA{ema_fast_p}/{ema_slow_p}* · {trend_line}\n"
+                f"{reaction}"
                 f"  └ *Metrics*   : TS `{ts_val:.2f}` · RVOL `{rvol_text}` · RSI `{rsi_val:.1f}`"
             )
 
         oa_cfg = ((cfg.get("ai_filter") or {}).get("openai") or {})
         oa_conf = float(oa_cfg.get("min_confidence", 75.0))
         oa_state = f"ON (min {oa_conf:.0f}%)" if oa_cfg.get("enabled", False) else "OFF"
+        frame_title = "H4 / M30 / M15 / M5" if use_retest else "5M / 15M / 1H"
+        requirements = ("H4 dan M30 searah · M15 lolos tren, RSI dan RVOL · retest EMA 8/21/55 M5 · AI dan risiko"
+                        if use_retest else "Tren M15, RSI, RVOL, AI dan risiko harus lolos.")
         card = (
             f"{SEPARATOR}\n"
-            f"🎯 *MATRIKS QUANT TREND (5M / 15M / 1H)*\n"
+            f"🎯 *MATRIKS QUANT TREND ({frame_title})*\n"
             f"{SEPARATOR}\n"
             f"• *Struktur*  : EMA{ema_fast_p}/{ema_slow_p} · Trend Strength ≥ `{min_ts:.2f}`\n"
             f"• *AI Filter* : OpenAI `{oa_state}` · Gemini `disabled`\n"
             f"{SEPARATOR}\n"
             + "\n".join(matrix_lines) + "\n"
             f"{SEPARATOR}\n"
-            f"ℹ️ Entry aktif saat Regime *TRENDING*, konfirmasi RSI/RVOL terpenuhi, dan lolos OpenAI Filter."
+            f"ℹ️ {requirements}"
         )
         bot.send_message(card, reply_markup=bot.get_main_keyboard())
         return
@@ -1097,13 +1123,15 @@ def handle_reset_risk_command(bot: TelegramBot, wipe_loss: bool = False):
 
 def request_full_risk_reset(bot: TelegramBot):
     """/reset & 🔄 Reset Risk: asks for inline confirmation before wiping today's loss."""
+    nonce = secrets.token_urlsafe(12)
+    bot.pending_risk_reset = (nonce, time.monotonic() + RISK_RESET_CONFIRM_SEC)
     bot.send_message(
         "⚠️ *Reset penuh* akan menghapus rugi terealisasi hari ini dari perhitungan "
         "batas rugi harian (anggaran kembali penuh).\n"
         "Untuk sekadar membuka kunci tanpa menghapus rugi, pakai 🟢 Buka Kunci.",
         reply_markup={"inline_keyboard": [[
-            {"text": "✅ Ya, reset penuh", "callback_data": "risk_reset_confirm"},
-            {"text": "Batal", "callback_data": "risk_reset_cancel"}]]})
+            {"text": "✅ Ya, reset penuh", "callback_data": f"risk_reset_confirm:{nonce}"},
+            {"text": "Batal", "callback_data": f"risk_reset_cancel:{nonce}"}]]})
 
 
 DIAGNOSIS_LABELS = {

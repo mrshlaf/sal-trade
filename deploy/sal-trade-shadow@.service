@@ -1,0 +1,17 @@
+[Unit]
+Description=Sal-Trade retest shadow comparison (%i)
+After=mt5-terminal.service
+BindsTo=mt5-terminal.service
+PartOf=mt5-terminal.service
+
+[Service]
+Type=simple
+User=%i
+WorkingDirectory=/home/%i/.local/share/sal-trade-shadow/current
+ExecStart=/usr/bin/bash deploy/run-shadow.sh --watch
+Restart=on-failure
+RestartSec=15
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

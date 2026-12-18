@@ -1,5 +1,7 @@
+import tempfile
 import unittest
 from contextlib import ExitStack
+from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import MagicMock, patch
 
@@ -77,6 +79,53 @@ class EntryExecutionTests(unittest.TestCase):
         result = strategy.calculate_rsi(series, period=3)
         self.assertAlmostEqual(result.iloc[-1], 2800 / 59)
         self.assertTrue(result.between(0, 100).all())
+
+    def _prepare_retest(self):
+        self.cfg.update(strategy_mode="quant_trend", quant_trend={"retest_enabled": True},
+                        ai_filter={"openai": {"enabled": True, "min_confidence": 72}})
+        m15 = pd.Timestamp("2026-12-15T01:00:00Z")
+        m5 = m15 + pd.Timedelta(minutes=15)
+        signal = dict(timeframe="15m", time=str(m15), direction="BUY",
+                      trigger_time=str(m5), expires_at=m5.timestamp() + 600)
+        setup = dict(entry_signal=signal, trigger_time=str(m5),
+                     ai_filter=dict(enabled=True, approved=True, confidence=85, quality="A"))
+        for module, name, value in [
+            (broker, "get_open_positions", []),
+            (mt5_client, "get_recent_loss_closes", {}),
+            (broker.time, "time", m5.timestamp() + 330),
+        ]:
+            self.stack.enter_context(patch.object(module, name, return_value=value))
+        self.stack.enter_context(patch("sal_trade.protections.protection_status", return_value={}))
+        return setup, m15, m5
+
+    def test_retest_preflight_rejects_wrong_m5_even_when_m15_matches(self):
+        setup, m15, m5 = self._prepare_retest()
+        wrong = pd.DataFrame({"date": [m5 - pd.Timedelta(minutes=5)]})
+        with patch.object(mt5_client, "get_ohlcv", side_effect=[pd.DataFrame({"date": [m15]}), wrong]) as feed:
+            result = self.assert_rejected(setup_info=setup, signal_price=100)
+        self.assertEqual(result["reason_code"], "CANDLE_EXPIRED")
+        self.assertEqual(feed.call_args.kwargs["timeframe"], "5m")
+        self.assertTrue(feed.call_args.kwargs["closed_only"])
+        setup["ai_filter"]["approved"] = False
+        self.assertEqual(self.assert_rejected(setup_info=setup)["reason_code"], "RETEST_REQUIRED")
+
+    def test_retest_preflight_sends_once_with_persistent_journal(self):
+        from sal_trade import entry_journal
+
+        setup, m15, m5 = self._prepare_retest()
+        frames = [pd.DataFrame({"date": [m15]}), pd.DataFrame({"date": [m5]})]
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(entry_journal, "JOURNAL_PATH", Path(folder) / "journal.json"),
+            patch.object(mt5, "account_info", return_value=NS(login=123, server="offline")),
+            patch.object(mt5_client, "get_ohlcv", side_effect=frames * 2),
+        ):
+            first = self.execute(setup_info=setup, signal_price=100)
+            self.assertTrue(first["success"], first.get("error"))
+            self.assertEqual(entry_journal.read_journal()[first["reference"]]["status"], "filled")
+            second = self.execute(setup_info=setup, signal_price=100)
+            self.assertEqual(second["reason_code"], "ENTRY_JOURNAL_BLOCKED")
+            self.send.assert_called_once()
 
     def test_quote_and_normalized_volume_are_validated(self):
         result = self.execute(volume=0.0109, signal_price=99.8)
@@ -182,7 +231,7 @@ class EntryExecutionTests(unittest.TestCase):
              patch.object(engine, "get_open_positions", return_value=[]), \
              patch.object(engine, "get_recent_loss_closes", return_value={}), \
              patch.object(engine, "LAST_FAILED", {}), \
-             patch.object(engine, "log_signal_decision") as decisions, \
+             patch.object(engine, "log_signal_decision"), \
              patch.object(engine, "is_market_open", return_value=True), \
              patch.object(engine, "get_current_quote", return_value={"spread_price": 0.1, "digits": 5}), \
              patch.object(engine, "get_ohlcv", return_value=pd.DataFrame({"close": [99.8]})) as rates, \

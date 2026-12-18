@@ -9,9 +9,8 @@ import json
 import math
 import threading
 from sal_trade.position_sizing import determine_risk_tier as determine_risk_tier
-from sal_trade.position_sizing import dynamic_risk_cap, size_dynamic_volume
+from sal_trade.position_sizing import dynamic_risk_cap, equity_risk_cap, size_dynamic_volume
 from sal_trade.runtime import atomic_json, day_window, MT5DataError
-from datetime import datetime, timezone
 from sal_trade.trade_costs import estimate_trade_costs, estimate_net_outcomes, estimate_net_stop_loss
 from sal_trade.daily_baseline import BASELINE_PATH, account_scope, read_baseline
 from sal_trade.flat_recovery import create_recovery, validate_recovery, control_pnl
@@ -305,7 +304,7 @@ def sync_risk_status() -> Dict[str, Any]:
                     raise MT5DataError("Daily baseline scope no longer matches configured account")
                 if not math.isfinite(state.get("day_start_floating_usc")):
                     raise MT5DataError("Imported baseline floating is invalid")
-            except (MT5DataError, ValueError, TypeError) as error:
+            except (MT5DataError, ValueError, TypeError):
                 state.update(daily_baseline_available=False, daily_baseline_status="unavailable_scope")
                 # A migrated or changed scope is re-proven against current history.
 
@@ -585,6 +584,14 @@ def validate_order(symbol: str, direction: str, volume: float, entry: float, sl:
         return False, "Algo trading MT5 tidak diizinkan", {}
     if acc["free_margin"] < 10.0:  # Minimum 10 USC free margin
         return False, f"Margin bebas tidak cukup ({acc['free_margin']} USC)", {}
+
+    if dynamic_cfg.get("hard_risk_pct_cap"):
+        try:
+            pct = sizing.get("risk_pct") if isinstance(sizing, dict) else None
+            max_loss_per_trade = min(dynamic_risk_cap(cfg, dynamic_cfg),
+                                     equity_risk_cap(dynamic_cfg, acc.get("equity"), pct))
+        except (KeyError, ValueError, TypeError, OverflowError):
+            return False, "Batas risiko ekuitas tidak valid", {}
 
     # 3. Concurrent Trades Check
     open_positions = get_open_positions(magics=[magic, 959595])

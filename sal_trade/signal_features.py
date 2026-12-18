@@ -348,7 +348,9 @@ def _barrier(bars, sign, entry, stop, target, risk, ask_offset, start):
             first_hit = "STOP" if stop_hit else "TARGET"   # stop wins ties (as replay)
             when = pd.Timestamp(bar["date"])
             when = when.tz_localize("UTC") if when.tzinfo is None else when.tz_convert("UTC")
-            minutes_to_hit = round((when - start).total_seconds() / 60, 1)
+            # Each source timestamp is the open of an M1 candle. Count its close
+            # relative to the actual entry, independent of the signal timeframe.
+            minutes_to_hit = round((when - start).total_seconds() / 60 + 1, 1)
             break
     return first_hit, minutes_to_hit, mfe, mae
 
@@ -379,6 +381,7 @@ def shadow_outcome(item: Dict[str, Any], bars: Optional[pd.DataFrame], horizon_m
     bar_min = max(1, int(item.get("bar_minutes") or 1))
     start = pd.Timestamp(item["candle_time"])
     start = start.tz_localize("UTC") if start.tzinfo is None else start.tz_convert("UTC")
+    start += pd.Timedelta(minutes=bar_min)
     target_r = abs(target - entry) / risk
 
     def summarize(frame):
@@ -387,7 +390,7 @@ def shadow_outcome(item: Dict[str, Any], bars: Optional[pd.DataFrame], horizon_m
         return hit, minutes, mfe, mae, close_r, {"STOP": -1.0, "TARGET": target_r}.get(hit, close_r)
 
     first_hit, minutes_to_hit, mfe, mae, close_r, outcome_r = summarize(bars)
-    cp_cutoff = start + pd.Timedelta(minutes=bar_min + max(1, int(checkpoint_min)))
+    cp_cutoff = start + pd.Timedelta(minutes=max(1, int(checkpoint_min)))
     bar_dates = pd.to_datetime(bars["date"], utc=True, errors="coerce")
     checkpoint = bars[bar_dates < cp_cutoff]
     if len(checkpoint) == 0:

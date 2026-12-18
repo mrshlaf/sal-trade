@@ -9,6 +9,7 @@ from decimal import Decimal, ROUND_DOWN, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_
 from typing import Dict, Any, Optional
 import MetaTrader5 as mt5
 import pandas as pd
+from sal_trade import retest
 
 from sal_trade.mt5_client import (
     load_config, ensure_mt5_connected, resolve_symbol, get_open_positions,
@@ -154,6 +155,14 @@ def execute_order(symbol: str, direction: str, volume: float, sl: float, tp: flo
         return {"success": False, "error": f"No live tick for {resolved}", "retryable_pre_send": True}
 
     cfg = load_config()
+    if cfg.get("strategy_mode") == "quant_trend" and retest.enabled(cfg):
+        ai = (setup_info or {}).get("ai_filter") or {}
+        if (not entry_signal or not entry_signal.get("trigger_time")
+                or entry_signal["trigger_time"] != setup_info.get("trigger_time")
+                or entry_signal.get("direction") != direction.upper()
+                or not retest.confirmed(ai, cfg)):
+            return {"success": False, "error": "Retest M5 atau konfirmasi AI tidak tersedia",
+                    "reason_code": "RETEST_REQUIRED"}
     magic = cfg.get("mt5", {}).get("magic", 777888)
     deviation = cfg.get("mt5", {}).get("deviation", 20)
     filling = get_filling_type(info)
@@ -351,10 +360,16 @@ def execute_order(symbol: str, direction: str, volume: float, sl: float, tp: flo
                     "reason_code": "CANDLE_EXPIRED"}
         bar_ts = pd.to_datetime(bars["date"].iloc[-1], utc=True, errors="coerce") if "date" in bars.columns else None
         sig_ts = pd.to_datetime(entry_signal["time"], utc=True, errors="coerce")
-        same_bar = (
-            (pd.notna(bar_ts) and pd.notna(sig_ts) and bar_ts == sig_ts)
-            or str(bars["date"].iloc[-1]) == str(entry_signal["time"])
-        )
+        same_bar = pd.notna(bar_ts) and pd.notna(sig_ts) and bar_ts == sig_ts
+        if same_bar and entry_signal.get("trigger_time"):
+            m5 = get_ohlcv(symbol, timeframe="5m", count=1, closed_only=True)
+            trigger = pd.to_datetime(entry_signal["trigger_time"], utc=True, errors="coerce")
+            last = (pd.to_datetime(m5["date"].iloc[-1], utc=True, errors="coerce")
+                    if m5 is not None and not m5.empty and "date" in m5 else None)
+            same_bar = (pd.notna(trigger) and trigger == last
+                        and (trigger + pd.Timedelta(minutes=5)).floor("15min") == sig_ts + pd.Timedelta(minutes=15)
+                        and trigger.timestamp() + 300 <= time.time() < trigger.timestamp() + 600
+                        and entry_signal["expires_at"] <= trigger.timestamp() + 600)
         if not same_bar or time.time() >= entry_signal["expires_at"]:
             return {"success": False, "error": "Signal candle is unavailable or expired",
                     "reason_code": "CANDLE_EXPIRED"}

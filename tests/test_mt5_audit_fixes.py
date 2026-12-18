@@ -39,18 +39,33 @@ class TelegramControlTests(unittest.TestCase):
             telegram.request_full_risk_reset(bot)
             reset.assert_not_called()
             markup = bot.send_message.call_args.kwargs["reply_markup"]
-            self.assertEqual(markup["inline_keyboard"][0][0]["callback_data"], "risk_reset_confirm")
+            data = markup["inline_keyboard"][0][0]["callback_data"]
+            self.assertTrue(data.startswith("risk_reset_confirm:"))
             with patch.object(telegram, "load_config", return_value={}):
-                telegram.handle_callback_query(bot, {"id": "q", "data": "risk_reset_confirm",
-                                                     "message": {"message_id": 1}})
+                callback = {"id": "q", "data": data, "message": {"message_id": 1}}
+                telegram.handle_callback_query(bot, callback)
+                telegram.handle_callback_query(bot, callback)
         reset.assert_called_once_with(offset_loss=True)
 
     def test_reset_cancel_changes_nothing(self):
         bot = MagicMock()
         bot.is_authorized.return_value = True
         with patch.object(telegram, "reset_daily_risk") as reset:
-            telegram.handle_callback_query(bot, {"id": "q", "data": "risk_reset_cancel",
-                                                 "message": {"message_id": 1}})
+            telegram.request_full_risk_reset(bot)
+            buttons = bot.send_message.call_args.kwargs["reply_markup"]["inline_keyboard"][0]
+            for button in reversed(buttons):
+                telegram.handle_callback_query(bot, {"id": "q", "data": button["callback_data"],
+                                                     "message": {"message_id": 1}})
+        reset.assert_not_called()
+
+    def test_expired_reset_button_cannot_change_risk(self):
+        bot = MagicMock()
+        bot.is_authorized.return_value = True
+        with patch.object(telegram.time, "monotonic", side_effect=[10, 131]), \
+             patch.object(telegram, "reset_daily_risk") as reset:
+            telegram.request_full_risk_reset(bot)
+            data = bot.send_message.call_args.kwargs["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+            telegram.handle_callback_query(bot, {"id": "q", "data": data})
         reset.assert_not_called()
 
     def test_stop_command_runs_lockdown(self):

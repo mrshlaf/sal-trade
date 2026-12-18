@@ -45,6 +45,7 @@
   "bep_enabled": false,
   "bep_trigger_r": 99.0,
   "quant_trend": {
+    "retest_enabled": true,
     "ema_fast": 20,
     "ema_slow": 50,
     "rsi_period": 14,
@@ -74,7 +75,7 @@
       "require_approval": true,
       "allow_adaptive_sizing": true,
       "min_risk_pct": 0.8,
-      "max_risk_pct": 1.8,
+      "max_risk_pct": 1.5,
       "min_sl_atr_mult": 1.6,
       "max_sl_atr_mult": 2.5,
       "min_tp_rr": 1.4,
@@ -93,29 +94,6 @@
     "auto_move_bep": true,
     "min_bep_profit_r": 0.4,
     "auto_close_on_reversal": false
-  },
-  "swing_donchian": {
-    "channel_period": 40,
-    "d1_fast_ema": 20,
-    "d1_slow_ema": 50,
-    "sl_atr_mult": 2.0,
-    "safety_tp_rr": 10.0,
-    "max_spread_to_sl": 0.25
-  },
-  "custom_exit": {
-    "enabled": false
-  },
-  "stop_loss": {
-    "atr_mult": 2.0
-  },
-  "take_profit": {
-    "target_rr": 10.0,
-    "crypto_target_rr": 10.0
-  },
-  "entry_filters": {
-    "max_trigger_candle_atr": null,
-    "max_ema21_distance_atr": null,
-    "htf_direction_filter": "aligned"
   },
   "protections": {
     "symbol_performance": {
@@ -145,51 +123,15 @@
     "horizon_minutes": 240,
     "checkpoint_minutes": 60
   },
-  "adversarial_debate": {
-    "enabled": false,
-    "check_htf_wicks": false,
-    "check_rsi_divergence": false,
-    "check_overextension": false
-  },
-  "volume_confirmation": {
-    "enabled": false,
-    "min_breakout_rvol": 1.1,
-    "dead_market_floor_rvol": 0.25,
-    "check_obv_trend": false
-  },
-  "symbol_probation": {
-    "enabled": false,
-    "max_consecutive_losses": 999,
-    "probation_duration_minutes": 0
-  },
-  "top_down_bounce": {
-    "enabled": false,
-    "use_swing_tp": false,
-    "min_swing_rr": 1.8,
-    "max_swing_rr": 3.0
-  },
-  "minimal_roi": {
-    "0": 10.0
-  },
-  "use_custom_stoploss": false,
-  "custom_stoploss_steps": [
-    [2.0, 0.5],
-    [3.5, 1.75],
-    [5.0, 3.0]
-  ],
   "trailing_stop": {
     "enabled": true,
     "mode": "r_multiple",
     "activation_r": 0.8,
-    "trail_distance_r": 0.45,
-    "atr_period": 14,
-    "atr_mult": 3.5
+    "trail_distance_r": 0.45
   },
   "partial_take_profit": {
     "enabled": true,
     "mode": "r_multiple",
-    "trigger_pnl_pct": 15.0,
-    "leverage": 15.0,
     "trigger_r": 1.0,
     "ratio": 0.5,
     "move_sl_to_bep": true
@@ -199,11 +141,8 @@
     "risk_pct": 1.5,
     "min_risk_usc": 2.0,
     "max_risk_usc": 22.0,
-    "risk_tiering_enabled": false,
-    "tier1_min_confluence": 80.0,
-    "tier1_risk_pct": 2.0,
-    "tier2_risk_pct": 1.5,
-    "tier3_risk_pct": 1.0
+    "hard_risk_pct_cap": true,
+    "risk_tiering_enabled": false
   },
   "fixed_lots": {
     "BTCUSDc": 0.01,

@@ -485,7 +485,6 @@ def is_value_zone_retest(df: Optional[pd.DataFrame], direction: str) -> bool:
         close = float(c_arr[-1])
         if close <= 0 or (np.std(c_arr) / close) < 1e-6:
             return False
-        opened = float(df["open"].iloc[-1]) if "open" in df.columns else float(c_arr[-2])
         low = float(df["low"].iloc[-1]) if "low" in df.columns else close
         high = float(df["high"].iloc[-1]) if "high" in df.columns else close
         c_series = pd.Series(c_arr)
@@ -1236,8 +1235,10 @@ def evaluate_quant_trend_setup(
     query_broker: bool = True,
     run_ai_filter: bool = True,
     ai_evaluator: Optional[Any] = None,
+    as_of: Optional[pd.Timestamp] = None,
 ) -> Dict[str, Any]:
-    """v5.0.0 Quant Trend 15m (EMA20/50) + Regime Detection + OpenAI AI Filter."""
+    """Quant Trend M15, optional closed M5 retest, then AI approval."""
+    from sal_trade import retest
     from sal_trade.ai_filter import evaluate_ai_filter
     from sal_trade.ft_strategy import QuantTrendStrategy
 
@@ -1279,7 +1280,9 @@ def evaluate_quant_trend_setup(
         return reject("data", "INVALID_SPREAD", "Invalid spread")
 
     df = df.assign(**dict(zip(columns, ohlc.T)))
-    metadata = {"pair": symbol, "multi_tf_dfs": multi_tf_dfs}
+    use_retest = retest.enabled(config)
+    # Retests use the trigger's cutoff, not the earlier M15 close.
+    metadata = {"pair": symbol, "multi_tf_dfs": {} if use_retest else multi_tf_dfs}
     df_ind = strat.populate_indicators(df, metadata)
     df_sig = strat.populate_entry_trend(df_ind, metadata)
     last = df_sig.iloc[-1]
@@ -1345,7 +1348,7 @@ def evaluate_quant_trend_setup(
         "ema_slow_period": periods["ema_slow"],
         "htf_bias": htf_bias,
         "htf_regimes": htf_regimes,
-        "htf_missing": [tf for tf in ("5m", "1h") if tf not in htf_regimes],
+        "htf_missing": [tf for tf in retest.timeframes(config) if tf not in htf_regimes],
         "market_session": market_session,
         "time": str(last["date"]) if "date" in df.columns else "",
     })
@@ -1385,6 +1388,20 @@ def evaluate_quant_trend_setup(
                       f"RSI {rsi:.6g} is outside the {side} range [{low:g}, {high:g}]",
                       actual=rsi, limit=[low, high], direction_candidate=side)
 
+    if use_retest:
+        try:
+            reaction = retest.check(df_sig, multi_tf_dfs, direction, periods["ema_fast"],
+                                    periods["ema_slow"], as_of=as_of)
+        except retest.RetestBlocked as error:
+            return reject("technical", error.code, str(error), direction_candidate=direction)
+        htf_regimes = reaction["trends"]
+        htf_bias = htf_regimes["4h"]["bias"]
+        base_info.update(htf_regimes=htf_regimes, htf_bias=htf_bias, htf_missing=[],
+                         m15_close=close, **{k: v for k, v in reaction.items() if k != "trends"})
+        # SL, TP and the broker's drift check must reference the reaction price.
+        close = reaction["trigger_close"]
+        base_info["close"] = close
+
     default_risk_pct = _fpos(dyn_cfg.get("risk_pct"), 1.5)
     default_sl_atr = _fpos(qt_cfg.get("sl_atr_mult"), 2.0)
     default_tp_rr = _fpos(qt_cfg.get("tp_rr"), 2.0)
@@ -1416,6 +1433,9 @@ def evaluate_quant_trend_setup(
         "time": str(last["date"]) if "date" in df.columns else "",
     }
 
+    if use_retest:
+        ai_context.update(trigger_time=reaction["trigger_time"], m15_close=base_info["m15_close"],
+                          retest_m5={k: v for k, v in reaction.items() if k != "trends"})
     if not run_ai_filter:
         ai_res = {
             "enabled": False,
@@ -1443,6 +1463,9 @@ def evaluate_quant_trend_setup(
         raw_conf = ai_res.get("confidence")
     ai_score = _fval(raw_conf, None)
     ai_reason = str(ai_res.get("reason") or "")
+    if use_retest and run_ai_filter and ai_approved and not retest.confirmed(ai_res, config):
+        return reject("ai", "AI_CONFIRMATION_REQUIRED", "Retest M5 memerlukan konfirmasi AI yang valid",
+                      direction_candidate=direction, ai_filter=dict(ai_res, approved=False))
     if not ai_approved:
         score_label = f"{ai_score:.12g}%" if ai_score is not None else "unavailable"
         return reject("ai", ai_res.get("reason_code") or "AI_REJECTED",
@@ -1491,8 +1514,8 @@ def evaluate_quant_trend_setup(
         tf: {
             "valid": True,
             "bias": info["bias"],
-            "regime": info["regime"],
-            "trend_strength": info["trend_strength"],
+            "regime": info.get("regime"),
+            "trend_strength": info.get("trend_strength"),
             "aligned": (
                 (direction == "BUY" and info["bias"] == "BULLISH")
                 or (direction == "SELL" and info["bias"] == "BEARISH")
@@ -1522,7 +1545,8 @@ def evaluate_quant_trend_setup(
         "direction": direction,
         "stage": "candidate",
         "reason_code": "SETUP_READY",
-        "setup_name": f"Quant Trend 15m (EMA{periods['ema_fast']}/{periods['ema_slow']})",
+        "setup_name": "Quant Trend H4/M30 + M15 + Retest M5" if use_retest else
+                      f"Quant Trend 15m (EMA{periods['ema_fast']}/{periods['ema_slow']})",
         "quality": quality,
         "risk_pct": round(used_risk_pct, 4),
         "ai_risk_pct": round(used_risk_pct, 4),
@@ -1558,6 +1582,7 @@ def evaluate_market_setup(
     monte_carlo: bool = True,
     run_ai_filter: bool = True,
     ai_evaluator: Optional[Any] = None,
+    as_of: Optional[pd.Timestamp] = None,
 ) -> Dict[str, Any]:
     """
     Evaluates current candle pattern for entry setup.
@@ -1569,7 +1594,7 @@ def evaluate_market_setup(
         return evaluate_quant_trend_setup(
             symbol, df, spread_price=spread_price, digits=digits,
             multi_tf_dfs=multi_tf_dfs, config=config, query_broker=query_broker,
-            run_ai_filter=run_ai_filter, ai_evaluator=ai_evaluator,
+            run_ai_filter=run_ai_filter, ai_evaluator=ai_evaluator, as_of=as_of,
         )
     if (config or {}).get("strategy_mode") == "swing_donchian":
         return evaluate_swing_donchian_setup(
@@ -1598,10 +1623,8 @@ def evaluate_market_setup(
     close = float(last["close"])
     atr = float(last["atr"])
     rsi = float(last["rsi"])
-    ema9 = float(last["ema_9"])
     ema21 = float(last["ema_21"])
     ema50 = float(last["ema_50"])
-    ema200 = float(last["ema_200"])
     
     if not np.isfinite(atr) or atr <= 0:
         return {"has_setup": False, "reason": "ATR is zero or negative"}
@@ -1798,11 +1821,6 @@ def evaluate_market_setup(
                 "multi_tf_matrix": multi_tf_result,
                 "reason": f"Spread too wide vs SL (Spread/SL = {spread_to_sl:.2f} > {max_spread_sl:.2f})"
             }
-
-    # Risk to Reward check
-    risk = abs(exec_entry - stop_price)
-    reward = abs(target_price - exec_entry)
-    rr_ratio = round(reward / risk, 2) if risk > 0 else target_rr
 
     # Descriptive diagnostics; this result does not approve an entry.
     mc = (simulate_monte_carlo(df, direction, exec_entry, stop_price, target_price, replays=1000)

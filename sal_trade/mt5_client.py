@@ -369,7 +369,9 @@ def get_multi_timeframe_ohlcv(
     """
     if timeframes is None:
         timeframes = ["5m", "15m", "30m", "1h", "4h"]
-    qt_cfg = load_config().get("quant_trend") or {}
+    from sal_trade import retest
+    cfg = load_config()
+    qt_cfg = cfg.get("quant_trend") or {}
     try:
         ema_slow = max(0, int(qt_cfg.get("ema_slow", 50)))
     except (TypeError, ValueError):
@@ -377,6 +379,8 @@ def get_multi_timeframe_ohlcv(
     result: Dict[str, Optional[pd.DataFrame]] = {}
     for tf in timeframes:
         base_count = 220 if tf in ["1h", "4h", "1d"] else 120
+        if retest.enabled(cfg) and tf in retest.timeframes(cfg):
+            base_count = retest.HISTORY
         count = max(base_count, ema_slow + 40)
         result[tf] = get_ohlcv(symbol, timeframe=tf, count=count, closed_only=closed_only)
     return result
