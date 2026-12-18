@@ -1434,8 +1434,20 @@ def evaluate_quant_trend_setup(
     }
 
     if use_retest:
+        spread_to_atr = spread_price / atr
         ai_context.update(trigger_time=reaction["trigger_time"], m15_close=base_info["m15_close"],
-                          retest_m5={k: v for k, v in reaction.items() if k != "trends"})
+                          retest_m5={
+                              "ema_8": reaction["ema_8"], "ema_21": reaction["ema_21"],
+                              "ema_55": reaction["ema_55"],
+                              "body_atr_m15": round(reaction["body_size"] / atr, 4),
+                              "wick_depth_atr_m15": round(reaction["wick_depth_from_ema8"] / atr, 4),
+                              "extension_from_ema8_atr_m15": round(abs(close - reaction["ema_8"]) / atr, 4),
+                              "rechecked_m15": reaction["rechecked_m15"],
+                          },
+                          spread_to_atr=round(spread_to_atr, 4),
+                          spread_to_base_sl=round(spread_to_atr / default_sl_atr, 4),
+                          base_sl_atr_mult=default_sl_atr, base_tp_rr=default_tp_rr,
+                          maximum_risk_pct=default_risk_pct)
     if not run_ai_filter:
         ai_res = {
             "enabled": False,

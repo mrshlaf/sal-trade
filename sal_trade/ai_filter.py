@@ -27,6 +27,20 @@ _SYSTEM_PROMPT = (
     '"risk_pct":num,"sl_atr_mult":num,"tp_rr":num,"reason":concise_under_16_words}'
 )
 
+_RETEST_PROMPT = (
+    "Review one closed-candle Quant Trend retest in the given BUY or SELL direction. "
+    "H4 and M30 describe trend direction. M15 describes setup quality. "
+    "M5 is the retest trigger, and close is its price. Evaluate the M5 body, wick depth and extension "
+    "from EMA8 in M15 ATR units. Evaluate execution friction using spread_to_base_sl. "
+    "Weigh the strongest reason to pass against the strongest reason to skip. "
+    "Treat a stretched close, weak rejection, marginal relative volume or costly spread as risks. "
+    "Reject when evidence is too weak. Grade A for clear support, B for adequate support, C for rejection. "
+    "Confidence is a setup assessment, never a probability of winning. Use supplied data only. "
+    "Keep risk_pct within maximum_risk_pct. Keep base SL/TP unless the supplied metrics justify a change. "
+    "Return one JSON object with approve (boolean), confidence (0-100), quality (A/B/C), "
+    "risk_pct, sl_atr_mult, tp_rr, and reason (at most 16 Indonesian words citing the deciding metric)."
+)
+
 _POSITION_REVIEW_PROMPT = (
     "Live MT5 In-Trade Position Reviewer. Compare ENTRY baseline vs CURRENT closed 15m & 1h indicators "
     "and active R-multiple. Judge whether the original thesis is still intact or broken/exhausted. "
@@ -401,7 +415,7 @@ def evaluate_ai_filter(
         "max_tokens": int(settings["max_tokens"]),
         "response_format": {"type": "json_object"},
         "messages": [
-            {"role": "system", "content": _SYSTEM_PROMPT},
+            {"role": "system", "content": _RETEST_PROMPT if (context or {}).get("trigger_time") else _SYSTEM_PROMPT},
             {"role": "user", "content": json.dumps(context or {}, default=str, separators=(",", ":"))},
         ],
     }
@@ -446,6 +460,8 @@ def evaluate_ai_filter(
             quality_rejected = True
 
         raw_reason = str(raw.get("reason") or "").strip()
+        if approved and (context or {}).get("trigger_time") and not raw_reason:
+            raise ValueError("AI retest approval requires a reason")
         if not raw_reason:
             raw_reason = "Approved by OpenAI filter" if approved else "Rejected by OpenAI filter"
         reason = _redact_secret(raw_reason, api_key)

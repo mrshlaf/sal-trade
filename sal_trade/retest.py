@@ -149,5 +149,7 @@ def check(signals, frames, direction, fast, slow, as_of=None):
         "ema_8": float(side * e8.iloc[-1]),
         "ema_21": float(side * e21.iloc[-1]),
         "ema_55": float(side * e55.iloc[-1]),
+        "wick_depth_from_ema8": float(e8.iloc[-1] - wick.iloc[-1]),
+        "body_size": float(close.iloc[-1] - side * bars["open"].iloc[-1]),
         "rechecked_m15": roll,
     }

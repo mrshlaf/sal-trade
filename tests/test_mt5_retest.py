@@ -98,6 +98,11 @@ class RetestTests(unittest.TestCase):
                     self.assertEqual(ctx["m15_close"], bars.close.iloc[-1])
                     self.assertEqual(ctx["close"], frames["5m"].close.iloc[-1])
                     self.assertEqual(set(ctx["htf_regimes"]), {"4h", "30m"})
+                    self.assertAlmostEqual(
+                        ctx["spread_to_base_sl"], round(1.0 / (ctx["atr"] * ctx["base_sl_atr_mult"]), 4)
+                    )
+                    self.assertGreater(ctx["retest_m5"]["body_atr_m15"], 0)
+                    self.assertGreater(ctx["retest_m5"]["wick_depth_atr_m15"], 0)
 
     def test_missing_stale_future_or_invalid_price_never_reaches_ai(self):
         ai = MagicMock(return_value=APPROVED)
@@ -186,6 +191,64 @@ class RetestTests(unittest.TestCase):
         ctx["trigger_time"] = "2026-06-01 22:30:00+00:00"
         self.assertFalse(ai_filter.evaluate_ai_filter(ctx, config(), requester=provider)["approved"])
         self.assertEqual(provider.call_count, 2)
+        baseline, retest_request = [call.args[1]["messages"][0]["content"] for call in provider.call_args_list]
+        self.assertNotEqual(baseline, retest_request)
+        self.assertIn("spread_to_base_sl", retest_request)
+
+    def test_retest_provider_must_explain_approval(self):
+        ai_filter.reset_daily_call_budget()
+        self.addCleanup(ai_filter.reset_daily_call_budget)
+        raw = json.dumps(dict(approve=True, confidence=94, quality="A"))
+        provider = MagicMock(return_value={"choices": [{"message": {"content": raw}}]})
+        result = ai_filter.evaluate_ai_filter({"trigger_time": "2026-06-01"}, config(), requester=provider)
+        self.assertFalse(result["approved"])
+        self.assertEqual(result["reason_code"], "AI_PROVIDER_ERROR")
+
+    def test_commodity_shadow_only_queues_feasible_minimum_lot(self):
+        bars, _, now = fixture(offset=0)
+        symbol = "XAGUSDc"
+        feed = MagicMock()
+        feed.get_account_summary.return_value = {"connected": True, "currency": "USC", "equity": 800}
+        feed.resolve_symbol.return_value = symbol
+        feed.get_open_positions.return_value = []
+        cfg = dict(config(), balance_currency="USC", max_positions_per_cluster=1)
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(broker.mt5, "symbol_info", return_value=SimpleNamespace(volume_min=0.01, point=0.001)),
+            patch.object(broker.mt5, "order_calc_profit") as pnl,
+            patch.object(broker.mt5, "order_send") as send,
+            patch.object(ai_filter, "evaluate_ai_filter") as ai,
+            patch("scripts.shadow_commodity.current_swap_reserve",
+                  return_value={"available": True, "reserve_per_lot_usc": 1}),
+        ):
+            path = Path(folder)
+            log = shadow_retest.ShadowLog(path, "commodity_m15")
+            audit = shadow_retest.CommodityAudit(path)
+            pnl.side_effect = [-20.9, 41]
+            rejected = shadow_retest.compare_commodity(feed, symbol, cfg, bars, QUOTE, now, log, audit)
+            self.assertEqual(rejected["commodity_m15"], "MIN_LOT_OVER_TARGET")
+            self.assertEqual(rejected["risk_cap_usc"], 12)
+            self.assertFalse(Path(log.pending_path).exists())
+            audit = shadow_retest.CommodityAudit(path)
+            self.assertEqual(shadow_retest.compare_commodity(feed, symbol, cfg, bars, QUOTE, now, log, audit), {})
+
+            bars = bars.assign(date=bars.date + pd.Timedelta(minutes=15))
+            now += pd.Timedelta(minutes=15)
+            feed.get_open_positions.return_value = [{"symbol": "XAUUSDc", "direction": "BUY"}]
+            pnl.side_effect = [-6, 12]
+            blocked = shadow_retest.compare_commodity(feed, symbol, cfg, bars, QUOTE, now, log, audit)
+            self.assertEqual(blocked["commodity_m15"], "CLUSTER_FULL")
+            self.assertFalse(Path(log.pending_path).exists())
+
+            bars = bars.assign(date=bars.date + pd.Timedelta(minutes=15))
+            now += pd.Timedelta(minutes=15)
+            feed.get_open_positions.return_value = []
+            pnl.side_effect = [-6, 12]
+            ready = shadow_retest.compare_commodity(feed, symbol, cfg, bars, QUOTE, now, log, audit)
+            self.assertEqual(ready["commodity_m15"], "SHADOW_ELIGIBLE")
+            self.assertEqual(len(json.loads(Path(log.pending_path).read_text())), 1)
+            ai.assert_not_called()
+            send.assert_not_called()
 
     def test_strict_sizing_overrides_floor_and_minimum_lot(self):
         info = SimpleNamespace(volume_step=0.01, volume_min=0.01, volume_max=10)

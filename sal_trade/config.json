@@ -67,7 +67,7 @@
       "model": "deepseek-v4.1-flash",
       "max_tokens": 350,
       "max_daily_calls": 500,
-      "max_daily_cost_idr": 500.0,
+      "max_daily_cost_idr": 80.0,
       "macro_cache_ttl_sec": 1800,
       "min_confidence": 72.0,
       "reject_quality_c": true,

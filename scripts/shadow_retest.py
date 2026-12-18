@@ -16,6 +16,8 @@ from sal_trade import retest
 from sal_trade.runtime import single_instance
 from sal_trade.signal_features import SignalRecorder
 from sal_trade.strategy import evaluate_quant_trend_setup
+from scripts.shadow_commodity import CommodityAudit, minimum_lot_check
+from sal_trade.cost_settings import OBSERVED_COST_PROFILE
 
 
 class ShadowLog(SignalRecorder):
@@ -41,6 +43,48 @@ def recorders(folder):
     return {label: ShadowLog(folder, label) for label in ("m15", "retest")}
 
 
+def shadow_setup(symbol, config, bars, frames, quote, now, *, use_retest, broker_specs=False):
+    qt = dict(config["quant_trend"], retest_enabled=use_retest)
+    return evaluate_quant_trend_setup(
+        symbol, bars, spread_price=quote["spread_price"], digits=quote["digits"],
+        multi_tf_dfs=frames, config=dict(config, quant_trend=qt),
+        query_broker=broker_specs, run_ai_filter=False, as_of=now,
+    )
+
+
+def record_setup(log, symbol, setup_time, setup, quote, config, label, *, lot=None):
+    features = {key: setup[key] for key in ("entry_price", "stop_price", "target_price", "atr", "rsi", "rvol")}
+    features.update(spread_price=quote["spread_price"], risk_price=setup["sl_distance"], target_rr=setup["tp_rr"])
+    signal_id = log.record(
+        symbol=symbol, direction=setup["direction"], setup_name=setup["setup_name"],
+        candle_time=setup.get("trigger_time", setup["time"]), bar_minutes=5 if label == "retest" else 15,
+        decision=f"SHADOW_{label.upper()}", features=features, version=config.get("version", ""), lot=lot,
+    )
+    if signal_id:
+        log.last[symbol] = setup_time
+
+
+def compare_commodity(feed, symbol, config, bars, quote, now, log, audit):
+    if bars is None or bars.empty or not quote:
+        return {"commodity_m15": "DATA_UNAVAILABLE"}
+    stamp = str(bars["date"].iloc[-1])
+    setup_time = pd.to_datetime(stamp, utc=True) + pd.Timedelta(minutes=15)
+    if now.floor("5min") != setup_time or (symbol, stamp) in audit.checked:
+        return {}
+    setup = shadow_setup(symbol, config, bars, {}, quote, now, use_retest=False, broker_specs=True)
+    if not setup["has_setup"]:
+        return {"commodity_m15": setup["reason_code"]}
+    status, checks = minimum_lot_check(feed, config, symbol, setup, now)
+    if status == "SHADOW_ELIGIBLE" and log.last.get(symbol) != setup_time:
+        record_setup(log, symbol, setup_time, setup, quote, config, "commodity_m15", lot=checks["minimum_lot"])
+        if log.last.get(symbol) != setup_time:
+            return {"commodity_m15": "LOG_UNAVAILABLE"}
+    audit.record(dict(observed_at=now.isoformat(), candle_time=stamp, symbol=symbol, side=setup["direction"],
+                      decision=status, spread_price=quote["spread_price"], **checks,
+                      **{key: setup[key] for key in ("entry_price", "stop_price", "target_price")}))
+    return {"commodity_m15": status, **checks}
+
+
 def compare(symbol, config, bars, frames, quote, now, logs):
     """One hypothetical entry per eligible signal, before AI and portfolio checks."""
     if bars is None or bars.empty or not quote:
@@ -55,38 +99,11 @@ def compare(symbol, config, bars, frames, quote, now, logs):
             continue
         if not use_retest and now.floor("5min") != setup_time:
             continue
-        qt = dict(config["quant_trend"], retest_enabled=use_retest)
-        setup = evaluate_quant_trend_setup(
-            symbol,
-            bars,
-            spread_price=quote["spread_price"],
-            digits=quote["digits"],
-            multi_tf_dfs=frames if use_retest else {},
-            config=dict(config, quant_trend=qt),
-            query_broker=False,
-            run_ai_filter=False,
-            as_of=now,
-        )
+        setup = shadow_setup(symbol, config, bars, frames if use_retest else {}, quote, now, use_retest=use_retest)
         result[label] = setup["reason_code"]
         if not setup["has_setup"]:
             continue
-        features = {
-            key: setup[key] for key in ("entry_price", "stop_price", "target_price", "atr", "rsi", "rvol")
-        }
-        features.update(
-            spread_price=quote["spread_price"], risk_price=setup["sl_distance"], target_rr=setup["tp_rr"]
-        )
-        if log.record(
-            symbol=symbol,
-            direction=setup["direction"],
-            setup_name=setup["setup_name"],
-            candle_time=setup.get("trigger_time", setup["time"]),
-            bar_minutes=5 if use_retest else 15,
-            decision=f"SHADOW_{label.upper()}",
-            features=features,
-            version=config.get("version", ""),
-        ):
-            log.last[symbol] = setup_time
+        record_setup(log, symbol, setup_time, setup, quote, config, label)
     return result
 
 
@@ -94,12 +111,16 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--watch", action="store_true", help="Repeat until interrupted. Default: one scan.")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "research_reports" / "shadow_retest")
+    parser.add_argument("--commodity-candidate", choices=("XAGUSDc",), help="Screen silver separately on M15.")
     args = parser.parse_args(argv)
     from sal_trade import mt5_client as feed
 
     config = feed.load_config()
     if config.get("strategy_mode") != "quant_trend" or config.get("timeframe") != "15m":
         parser.error("Quant Trend M15 required")
+    if args.commodity_candidate and (args.commodity_candidate in config["watched_symbols"]
+                                    or args.commodity_candidate not in OBSERVED_COST_PROFILE["symbols"]):
+        parser.error("Commodity candidate must be outside the watched set and have a shadow cost profile")
     settings = config.get("signal_logging") or {}
     horizon = int(settings.get("horizon_minutes", 240))
     checkpoint = min(horizon, int(settings.get("checkpoint_minutes", 60)))
@@ -107,18 +128,28 @@ def main(argv=None):
     folder.mkdir(parents=True, exist_ok=True)
     with single_instance(folder / "shadow.lock"):
         logs = recorders(folder)
+        symbols = list(config["watched_symbols"])
+        if args.commodity_candidate:
+            symbols.append(args.commodity_candidate)
+            commodity = ShadowLog(folder, "commodity_m15")
+            audit = CommodityAudit(folder)
+            print(f"Commodity shadow active for {args.commodity_candidate} on M15", flush=True)
         last_status = {}
         while True:
-            for symbol in config["watched_symbols"]:
+            for symbol in symbols:
                 if feed.is_market_open(symbol):
                     bars = feed.get_ohlcv(symbol, timeframe="15m", count=retest.HISTORY, closed_only=True)
-                    frames = {
-                        tf: feed.get_ohlcv(symbol, timeframe=tf, count=retest.HISTORY, closed_only=True)
-                        for tf in ("5m", "30m", "4h")
-                    }
                     quote = feed.get_current_quote(symbol)
-                    now = pd.Timestamp.now(tz="UTC")
-                    result = compare(symbol, config, bars, frames, quote, now, logs)
+                    if symbol == args.commodity_candidate:
+                        now = pd.Timestamp.now(tz="UTC")
+                        result = compare_commodity(feed, symbol, config, bars, quote, now, commodity, audit)
+                    else:
+                        frames = {
+                            tf: feed.get_ohlcv(symbol, timeframe=tf, count=retest.HISTORY, closed_only=True)
+                            for tf in ("5m", "30m", "4h")
+                        }
+                        now = pd.Timestamp.now(tz="UTC")
+                        result = compare(symbol, config, bars, frames, quote, now, logs)
                 else:
                     now = pd.Timestamp.now(tz="UTC")
                     result = {"feed": "MARKET_UNAVAILABLE"}
@@ -128,6 +159,8 @@ def main(argv=None):
                     last_status[symbol] = status
             for log in logs.values():
                 log.process_due(feed.get_closed_bars_range, horizon_min=horizon, checkpoint_min=checkpoint)
+            if args.commodity_candidate:
+                commodity.process_due(feed.get_closed_bars_range, horizon_min=horizon, checkpoint_min=checkpoint)
             if not args.watch:
                 break
             time.sleep(max(1, int(config.get("scan_interval_sec", 30))))
