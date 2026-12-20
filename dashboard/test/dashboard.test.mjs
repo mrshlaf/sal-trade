@@ -77,6 +77,7 @@ test('enforces login, rejects invalid password, issues HttpOnly cookie, and allo
     assert.equal(authed.status, 200);
     const dashHtml = await authed.text();
     assert.match(dashHtml, /Kinerja trading/);
+    assert.match(dashHtml, /id="live-decisions-summary"/);
     assert.doesNotMatch(dashHtml, /test-password-only/);
 
     const out = await handler.fetch(new Request('https://example.vercel.app/', {

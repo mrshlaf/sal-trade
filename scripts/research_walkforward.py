@@ -704,6 +704,8 @@ def compare_portfolio(args):
     from scripts.shadow_portfolios import main as portfolio_main
 
     cli = ["--data-dir", str(args.data_dir), "--config", str(args.config), "--output-dir", str(args.output_dir)]
+    if args.ai_decisions:
+        cli.extend(["--ai-decisions", str(args.ai_decisions)])
     if args.start:
         cli.extend(["--start", args.start])
     if args.end:
@@ -748,6 +750,7 @@ def main(argv=None):
     cp.add_argument("--data-dir", required=True)
     cp.add_argument("--config", default=str(CONFIG_PATH))
     cp.add_argument("--output-dir", default=str(ROOT / "research_reports" / datetime.now().strftime("pf_%Y%m%d_%H%M%S")))
+    cp.add_argument("--ai-decisions")
     cp.add_argument("--start")
     cp.add_argument("--end")
     cp.add_argument("--portfolios", nargs="*")

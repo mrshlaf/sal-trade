@@ -14,6 +14,7 @@ Lihat [implementasi audit plan 20 Desember 2026 (P0–P3)](audit-p0-p3-implement
 | `sal-trade-bot.service` | Bot produksi, Telegram, dan pengelolaan posisi |
 | `sal-trade-dashboard.service` | Dashboard yang membaca telemetri produksi |
 | `sal-trade-shadow@ubuntu.service` | Pembanding teknikal M15 dan retest M5, plus skrining multi-kandidat non-watched (`XAGUSDc`, `US30c`, `US500c`, `USTECc`, `AUDUSDc`, `USDCADc`, `EURJPYc`, `GBPJPYc`) |
+| `sal-trade-shadow-portfolios@ubuntu.timer` / `.service` | Evaluasi harian *read-only* 7 portofolio shadow P2/P3 (`01:15:00 UTC`, `Type=oneshot`) melalui [`run-shadow-portfolios.sh`](run-shadow-portfolios.sh) → `~/.local/share/sal-trade-shadow/portfolio_reports/latest/` |
 
 Shadow membaca candle dan quote dari terminal yang sama memakai Python di Wine. Shadow memakai log dan lock sendiri. Ia tidak membuat order, mengirim pesan Telegram, atau memanggil NusaGate. Jangan salin token, kata sandi, atau state produksi ke folder shadow.
 
@@ -41,6 +42,20 @@ journalctl -u sal-trade-shadow@ubuntu.service -n 30 --no-pager
 ```
 
 Ganti `COMMIT` dengan hash rilis. Untuk VPS ini, launcher memakai `~/.wine-mt5`, display `:99` dan Python 3.12 di Wine. Jalankan smoke test ke direktori data sementara melalui `SAL_TRADE_SHADOW_DATA` ketika layanan shadow sedang berjalan agar tidak berebut lock. Simpan data runtime di `~/.local/share/sal-trade-shadow/data`. Untuk rollback, arahkan `current` ke rilis sebelumnya, pasang ulang unit dari rilis tersebut, jalankan `systemctl daemon-reload`, lalu restart instance shadow. Produksi dapat diperiksa terpisah dengan `systemctl status sal-trade-bot`.
+
+## 2b. Deploy evaluasi harian multi-portofolio shadow (P2/P3)
+
+Pasang unit oneshot dan timer harian dari rilis yang sama (`current`):
+
+```bash
+sudo install -m 644 "$release/deploy/sal-trade-shadow-portfolios@.service" /etc/systemd/system/
+sudo install -m 644 "$release/deploy/sal-trade-shadow-portfolios@.timer" /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now sal-trade-shadow-portfolios@ubuntu.timer
+systemctl list-timers 'sal-trade-shadow-portfolios@*' --no-pager
+```
+
+Untuk uji satu kali segera tanpa menunggu jadwal `01:15 UTC`: `sudo systemctl start sal-trade-shadow-portfolios@ubuntu.service`. Hasil tersimpan di `~/.local/share/sal-trade-shadow/portfolio_reports/latest/{portfolio_summary.csv,portfolio_report.json}` (read-only, tanpa `order_send`, Telegram, atau panggilan AI berbayar).
 
 ## 3. Membaca hasil dan status entry
 

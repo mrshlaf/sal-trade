@@ -127,6 +127,69 @@ class P0DailyLossEscalationTests(unittest.TestCase):
             self.assertTrue(state["liquidation_required"])
             self.assertEqual(state["available_entry_budget_usc"], 0.0)
 
+    def test_restart_persistence_cross_wib_and_idempotent_lockdown(self):
+        cfg = _base_cfg()
+        with tempfile.TemporaryDirectory() as td, \
+             patch.object(risk_guardian, "STATE_PATH", str(Path(td) / "risk_state.json")), \
+             patch.object(risk_guardian, "load_config", return_value=cfg), \
+             patch.object(risk_guardian, "get_open_positions", return_value=[]), \
+             patch.object(risk_guardian, "calculate_reserved_risk", return_value=0.0), \
+             patch.object(risk_guardian, "_maybe_log_daily_profit"):
+            # Escalate profit lock -> daily loss, then simulate restart (reload from disk).
+            for val in (62, 29, -61):
+                with patch.object(risk_guardian, "get_today_deals_profit", return_value=val), \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    risk_guardian.sync_risk_status()
+            reloaded = risk_guardian.load_risk_state()
+            self.assertTrue(reloaded["liquidation_required"])
+            self.assertEqual(reloaded["halt_type"], "daily_loss")
+
+            # Cross-WIB midnight: daily_loss clears while manual + liquidation_required persists.
+            tomorrow_cfg = _base_cfg()
+            with patch.object(risk_guardian, "day_window", return_value=(None, None, "2099-01-01")):
+                rolled = risk_guardian.load_risk_state(persist=False)
+                self.assertFalse(rolled["halted"])
+                self.assertFalse(rolled["liquidation_required"])
+            risk_guardian.save_risk_state({"date": risk_guardian.day_window(cfg)[2], "halted": True, "halt_type": "manual"})
+            with patch.object(risk_guardian, "day_window", return_value=(None, None, "2099-01-01")):
+                rolled_manual = risk_guardian.load_risk_state(persist=False)
+                self.assertTrue(rolled_manual["halted"])
+                self.assertEqual(rolled_manual["halt_type"], "manual")
+                self.assertTrue(rolled_manual["liquidation_required"])
+
+            # Emergency lockdown retry: market closed first, then closes cleanly, then flat (no dup close).
+            pos = [{"ticket": 77, "symbol": "EURUSDc", "volume": 0.01}]
+            with patch.object(broker, "load_config", return_value=tomorrow_cfg), \
+                 patch.object(broker, "get_open_positions", side_effect=[pos, pos, []]), \
+                 patch.object(broker, "close_position_by_ticket", side_effect=[
+                     {"success": False, "error": "Market closed"},
+                     {"success": True, "price": 1.08},
+                 ]) as close_mock:
+                r1 = broker.emergency_lockdown(manual=False)
+                r2 = broker.emergency_lockdown(manual=False)
+                r3 = broker.emergency_lockdown(manual=False)
+            self.assertEqual(r1["closed_count"], 0)
+            self.assertTrue(r1["errors"])
+            self.assertEqual(r2["closed_count"], 1)
+            self.assertEqual(r3["closed_count"], 0)
+            self.assertEqual(close_mock.call_count, 2)
+
+    def test_open_position_without_sl_still_escalates_daily_loss(self):
+        cfg = _base_cfg()
+        with tempfile.TemporaryDirectory() as td, \
+             patch.object(risk_guardian, "STATE_PATH", str(Path(td) / "risk_state.json")), \
+             patch.object(risk_guardian, "load_config", return_value=cfg), \
+             patch.object(risk_guardian, "get_open_positions", return_value=[{"profit": -70.0, "swap": 0.0, "sl": 0.0}]), \
+             patch.object(risk_guardian, "calculate_reserved_risk", side_effect=risk_guardian.MT5DataError("no SL")), \
+             patch.object(risk_guardian, "get_today_deals_profit", return_value=0.0), \
+             patch.object(risk_guardian, "_maybe_log_daily_profit"), \
+             contextlib.redirect_stdout(io.StringIO()):
+            state = risk_guardian.sync_risk_status()
+        self.assertFalse(state["data_available"])
+        self.assertEqual(state["halt_type"], "daily_loss")
+        self.assertTrue(state["liquidation_required"])
+        self.assertEqual(state["available_entry_budget_usc"], 0.0)
+
 
 class P0SizingAndAIRiskTests(unittest.TestCase):
     def tearDown(self):
@@ -284,6 +347,60 @@ class P0PeriodicReviewAndProtectionsTests(unittest.TestCase):
             self.assertEqual(failed["history_status"], "failed")
             self.assertTrue(failed["history_unavailable"])
 
+            # Partial history (missing overnight position lookup) -> partial & blocks new entries.
+            protections.reset_cache()
+            orphan_exit = SimpleNamespace(
+                type=1, entry=1, position_id=999, symbol="BTCUSDc", volume=0.01,
+                magic=777888, time=1_700_000_000, profit=-2.0, swap=0.0, commission=0.0, fee=0.0,
+            )
+            m.history_deals_get.side_effect = lambda *a, **k: None if "position" in k else [orphan_exit]
+            partial = protections.protection_status(cfg, [777888], ["BTCUSDc"])
+            self.assertEqual(partial["history_status"], "partial")
+            self.assertFalse(partial["data_reliable"])
+            self.assertTrue(partial["history_unavailable"])
+            self.assertIsNotNone(partial["global_pause"])
+
+    def test_periodic_review_skips_auto_bep_on_volume_change_and_stale_tick(self):
+        bot = MagicMock()
+        rev_cfg = {"auto_move_bep": True, "auto_close_on_reversal": False, "min_open_minutes": 10,
+                   "alert_confidence_min": 70.0, "min_bep_profit_r": 0.4, "notify_when_aligned": True}
+        snap = {"ticket": 99, "symbol": "BTCUSDc", "direction": "BUY", "volume": 0.04,
+                "price_open": 100.0, "price_current": 102.0, "sl": 98.0, "open_time_ts": 1_700_000_000}
+        live_changed = dict(snap, volume=0.02)
+        review = {"ticket": 99, "symbol": "BTCUSDc", "direction": "BUY", "pnl_usc": 4.0,
+                  "current_r": 1.0, "ai": {"status": "ok", "action": "MOVE_BEP", "aligned": True,
+                                            "confidence": 85.0, "changed": "parsial", "reason": "cek"}}
+        with patch.object(engine, "is_market_open", return_value=True), \
+             patch.object(engine, "modify_position_bep") as bep, \
+             patch.object(engine, "get_position_tracking", return_value={"initial_risk": 2.0}):
+            sent = engine._apply_periodic_review_result(bot, live_changed, snap, review, rev_cfg,
+                                                        rate=165.0, now_val=1_700_001_000)
+            self.assertTrue(sent)
+            bep.assert_not_called()
+            self.assertIn("volume berubah", bot.send_message.call_args.args[0])
+
+        with patch.object(engine, "is_market_open", return_value=False), \
+             patch.object(engine, "modify_position_bep") as bep, \
+             patch.object(engine, "get_position_tracking", return_value={"initial_risk": 2.0}):
+            bot.reset_mock()
+            sent2 = engine._apply_periodic_review_result(bot, snap, snap, review, rev_cfg,
+                                                         rate=165.0, now_val=1_700_001_000)
+            self.assertTrue(sent2)
+            bep.assert_not_called()
+            self.assertIn("pasar tutup", bot.send_message.call_args.args[0])
+
+    def test_periodic_review_state_persists_across_restart(self):
+        with tempfile.TemporaryDirectory() as td:
+            state_file = str(Path(td) / "position_review_state.json")
+            with patch.object(engine, "_REVIEW_STATE_PATH", state_file):
+                engine._POSITION_AI_REVIEW_TS.clear()
+                engine._POSITION_AI_REVIEW_TS[42] = 1_700_000_123.0
+                engine._save_review_timestamps()
+                engine._POSITION_AI_REVIEW_TS.clear()
+                engine._load_review_timestamps()
+                self.assertEqual(engine._POSITION_AI_REVIEW_TS[42], 1_700_000_123.0)
+                engine._POSITION_AI_REVIEW_TS.clear()
+
 
 class P1DecisionAndWorkerTests(unittest.TestCase):
     def test_unconsumed_ai_future_triggers_early_scan_once_and_prunes(self):
@@ -427,11 +544,89 @@ class P2PortfolioShadowTests(unittest.TestCase):
             frames, specs, cfg, portfolios=["control_strict", "h1_priority", "audusd_conditional", "tier_a_110_shadow"]
         )
         self.assertEqual(set(report["baseline"]), {"control_strict", "h1_priority", "audusd_conditional", "tier_a_110_shadow"})
+        self.assertEqual(set(report), {"baseline", "cost_15x_0m", "delay_10x_1m", "stress_15x_delay1", "gates", "control"})
+        with tempfile.TemporaryDirectory() as td:
+            shadow_portfolios.write_outputs(Path(td), report)
+            with (Path(td) / "portfolio_summary.csv").open(encoding="utf-8") as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual(len(rows), 4)
+            for col in ("weekday_fills_100h", "weekend_fills_100h", "cost_15x_usc", "delay_1m_usc",
+                        "stress_15x_1m_usc", "without_best_week_usc", "sess_london_usc"):
+                self.assertIn(col, rows[0])
+            # Verify --ai-decisions CSV loader parses explicit AI outcomes only.
+            dec_csv = Path(td) / "dec.csv"
+            dec_csv.write_text(
+                "symbol,time,ai_status,ai_confidence,ai_quality,ai_risk_pct\n"
+                "BTCUSDc,2026-11-01 00:00:00+00:00,approved,78,A,1.0\n"
+                "ETHUSDc,2026-11-01 00:00:00+00:00,not_checked,,,\n",
+                encoding="utf-8",
+            )
+            ai_map = shadow_portfolios.load_ai_decisions(dec_csv)
+            self.assertEqual(len(ai_map), 1)
+            self.assertTrue(ai_map[("BTCUSDc", "2026-11-01 00:00:00+00:00")]["approved"])
         for name, res in report["baseline"].items():
             self.assertEqual(res["summary"]["risk_breaches"], 0)
             self.assertEqual(res["summary"]["duplicate_orders"], 0)
             self.assertIn("fills_per_100_active_hours", res["summary"])
+            self.assertIn("by_session", res["summary"])
             self.assertFalse(report["gates"][name]["ready_for_demo"])
+
+    def test_late_signal_revalidation_flag_and_daily_report_sync(self):
+        cfg = _base_cfg()
+        cfg["experiments"]["revalidate_late_signals"] = True
+        cfg["signal_logging"] = {"enabled": False}
+        bars = _make_m1_frame("2026-12-20 00:00", 60, 100.0, drift=0.1)
+        bars["date"] = pd.date_range("2026-12-20 00:00", periods=60, freq="15min", tz="UTC")
+        bar_close_ts = bars["date"].iloc[-1].timestamp() + 900.0
+        late_now = bar_close_ts + 250.0
+        setup_late = {
+            "has_setup": True, "symbol": "BTCUSDc", "direction": "BUY", "setup_name": "quant_trend_m15",
+            "entry_price": 106.0, "stop_price": 104.0, "target_price": 110.0, "ema_fast": 105.5,
+            "time": str(bars["date"].iloc[-1]), "ai_filter": {"enabled": True, "approved": True, "confidence": 80, "quality": "A"},
+        }
+        bot = MagicMock()
+        with patch.object(engine, "load_config", return_value=cfg), \
+             patch.object(engine, "sync_risk_status", return_value={"halted": False, "data_available": True, "available_entry_budget_usc": 50.0}), \
+             patch.object(engine, "get_open_positions", return_value=[]), \
+             patch.object(engine, "get_recent_loss_closes", return_value={}), \
+             patch.object(engine, "protection_status", return_value={"global_pause": None, "paused_symbols": {}}), \
+             patch.object(engine, "LAST_FAILED", {}), patch.object(engine, "LAST_ALERTED", {}), \
+             patch.object(engine, "LAST_CLUSTER_ENTRY", {}), patch.object(engine, "LAST_SCANNED_BAR", {}), \
+             patch.object(engine, "ENTRY_RETRY", {}), patch.object(engine, "LAST_AI_RETRY_BAR", {}), \
+             patch.object(engine, "is_market_open", return_value=True), \
+             patch.object(engine, "get_ohlcv", return_value=bars), \
+             patch.object(engine, "get_multi_timeframe_ohlcv", return_value={}), \
+             patch.object(engine, "get_current_quote", side_effect=[
+                 {"bid": 105.9, "ask": 106.0, "spread_price": 0.1, "digits": 2},
+                 {"bid": 104.9, "ask": 105.0, "spread_price": 0.1, "digits": 2},
+             ]), \
+             patch.object(engine, "evaluate_market_setup", return_value=setup_late), \
+             patch.object(engine, "log_signal_decision"), \
+             patch.object(engine, "execute_order") as exec_mock, \
+             patch.object(engine.time, "time", return_value=late_now), \
+             contextlib.redirect_stdout(io.StringIO()):
+            engine.scan_markets_and_execute(bot)
+            exec_mock.assert_not_called()
+            self.assertEqual(engine.LAST_ENTRY_DECISION["BTCUSDc"]["decision"], "REJECTED_PREFLIGHT")
+            self.assertEqual(engine.LAST_ENTRY_DECISION["BTCUSDc"]["reason_code"], "LATE_SIGNAL_INVALIDATED")
+
+        # Verify send_daily_report appends unified decision summary.
+        with tempfile.TemporaryDirectory() as td:
+            dec_file = Path(td) / "sig.csv"
+            dec_file.write_text(
+                "timestamp,symbol,decision_id,decision,stage,reason_code\n"
+                "2026-12-20 01:00:00 UTC,BTCUSDc,x1,REJECTED_TECH,technical,SIDEWAYS\n",
+                encoding="utf-8",
+            )
+            rbot = MagicMock()
+            with patch.object(telegram_bot, "load_config", return_value=cfg), \
+                 patch.object(telegram_bot, "get_day_deals_summary", side_effect=telegram_bot.MT5DataError("offline")), \
+                 patch.object(telemetry_logger, "SIGNAL_LOG_PATH", str(dec_file)), \
+                 patch.object(telemetry_logger, "daily_summary", return_value={"date": "2026-12-20", "trades": 0, "wins": 0, "losses": 0, "breakeven": 0, "net_usc": 0.0, "gross_profit_usc": 0.0}):
+                telegram_bot.send_daily_report(rbot, pd.Timestamp("2026-12-20").date(), attach=False)
+            msg = rbot.send_message.call_args.args[0]
+            self.assertIn("Keputusan Entry Terpadu", msg)
+            self.assertIn("SIDEWAYS (1)", msg)
 
 
 if __name__ == "__main__":

@@ -205,8 +205,23 @@ function renderLiveSummary(payload) {
     const minRvol = cfg.minVolumeRatio !== null && cfg.minVolumeRatio !== undefined ? `${cfg.minVolumeRatio}x` : '—';
     const minTs = cfg.minTrendStrength !== null && cfg.minTrendStrength !== undefined ? `${cfg.minTrendStrength}` : '—';
     const dec = payload.decisionSummary;
-    const decNote = dec ? ` · ${dec.finalCount} final/${dec.dataWaitOnly} tunggu/${dec.unresolvedPending} pending` : '';
-    el('live-filter-sub').textContent = `${(cfg.watchedSymbols || []).length} pair · Min Conf ${minConf} · RVOL ${minRvol} · TS ${minTs}${decNote}`;
+    el('live-filter-sub').textContent = `${(cfg.watchedSymbols || []).length} pair · Min Conf ${minConf} · RVOL ${minRvol} · TS ${minTs}`;
+    const decVal = el('live-decisions-summary');
+    const decSub = el('live-decisions-sub');
+    if (decVal && decSub) {
+      if (dec) {
+        decVal.textContent = `${number.format(dec.finalCount)} final · ${number.format(dec.executed)} exec`;
+        const topReasons = Object.entries(dec.reasons || {})
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 3)
+          .map(([k, v]) => `${k} (${v})`)
+          .join(', ') || '—';
+        decSub.textContent = `${number.format(dec.dataWaitOnly)} tunggu data · ${number.format(dec.unresolvedPending)} pending · Top: ${topReasons}`;
+      } else {
+        decVal.textContent = '—';
+        decSub.textContent = 'Log keputusan belum tersedia.';
+      }
+    }
   }
 }
 

@@ -132,6 +132,17 @@ def capture_signal(symbol, df, multi_tf, quote, cfg, setup, decision, reason="",
             except (TypeError, ValueError):
                 cost_idr = ""
         enriched_ctx = dict(context or {}, market_session=get_market_session())
+        risk_cap = (setup.get("lot_sizing") or {}).get("hard_cap_usc", "")
+        if risk_cap == "":
+            try:
+                from sal_trade.position_sizing import dynamic_risk_cap
+                cap_val = dynamic_risk_cap(cfg or {}, (cfg or {}).get("dynamic_lot_sizing") or {})
+                avail_val = enriched_ctx.get("available_budget_usc")
+                if isinstance(avail_val, (int, float)) and np.isfinite(avail_val) and avail_val > 0:
+                    cap_val = min(cap_val, float(avail_val))
+                risk_cap = round(cap_val, 4)
+            except Exception:
+                risk_cap = ""
         enriched_ctx.update({
             "decision_id": setup.get("decision_id") or enriched_ctx.get("decision_id", ""),
             "ai_status": ai.get("status", ""),
@@ -147,7 +158,7 @@ def capture_signal(symbol, df, multi_tf, quote, cfg, setup, decision, reason="",
             "pre_ai_tp_rr": qt_cfg.get("tp_rr", "") if is_quant else "",
             "post_ai_sl_atr": ai.get("sl_atr_mult", ""),
             "post_ai_tp_rr": ai.get("tp_rr", ""),
-            "risk_cap_usc": (setup.get("lot_sizing") or {}).get("hard_cap_usc", ""),
+            "risk_cap_usc": risk_cap,
             "projected_risk_usc": setup.get("projected_risk_usc", ""),
             "actual_risk_usc": setup.get("actual_risk_usc", ""),
             "fill_time_utc": setup.get("fill_time_utc", ""),
@@ -1479,6 +1490,39 @@ def scan_markets_and_execute(bot: TelegramBot, *, ai_worker=None) -> List[Dict[s
                     notify_blocked(reason)
                     continue
 
+                # Optional P2 late-signal revalidation (disabled by default in live).
+                if quant and exp_cfg.get("revalidate_late_signals", False):
+                    sig_age = setup.get("signal_age_sec")
+                    if isinstance(sig_age, (int, float)) and sig_age > 180.0:
+                        fresh_quote = get_current_quote(s)
+                        if not fresh_quote or not is_market_open(s):
+                            setup.update(stage="preflight", reason_code="LATE_SIGNAL_MARKET_STALE")
+                            decide("REJECTED_PREFLIGHT", f"Sinyal terlambat {sig_age:.0f}s dan kuotasi tidak segar")
+                            notify_blocked(f"Sinyal terlambat {sig_age:.0f}s; kuotasi tidak segar")
+                            continue
+                        sig_entry = float(setup.get("entry_price") or 0.0)
+                        sig_sl = float(setup.get("stop_price") or 0.0)
+                        sl_dist = abs(sig_entry - sig_sl)
+                        live_px = float(fresh_quote["ask"] if setup["direction"] == "BUY" else fresh_quote["bid"])
+                        max_drift = float(cfg.get("max_entry_drift_r", 0.35))
+                        max_spread_sl = float((cfg.get("quant_trend") or {}).get("max_spread_to_sl", 0.25))
+                        live_spread = float(fresh_quote.get("spread_price") or 0.0)
+                        ema_f_val = float(setup.get("ema_fast") or 0.0)
+                        ema_broken = (
+                            ema_f_val > 0
+                            and ((setup["direction"] == "BUY" and live_px < ema_f_val)
+                                 or (setup["direction"] == "SELL" and live_px > ema_f_val))
+                        )
+                        drift_bad = sl_dist > 0 and max_drift > 0 and abs(live_px - sig_entry) / sl_dist > max_drift
+                        spread_bad = sl_dist > 0 and max_spread_sl > 0 and live_spread > max_spread_sl * sl_dist
+                        if ema_broken or drift_bad or spread_bad:
+                            why = ("harga menembus EMA cepat" if ema_broken else
+                                   "drift melewati batas" if drift_bad else "spread melebar")
+                            setup.update(stage="preflight", reason_code="LATE_SIGNAL_INVALIDATED")
+                            decide("REJECTED_PREFLIGHT", f"Revalidasi sinyal terlambat ({sig_age:.0f}s) gagal: {why}")
+                            notify_blocked(f"Revalidasi sinyal terlambat gagal: {why}")
+                            continue
+
                 sizing_options = {"available_budget_usc": risk_state.get("available_entry_budget_usc")} if quant else {}
                 lot = get_symbol_lot(s, entry=setup.get("entry_price"), sl=setup.get("stop_price"),
                                      direction=setup.get("direction"), setup_info=setup, **sizing_options)
@@ -2634,15 +2678,35 @@ def _apply_periodic_review_result(
     )
 
     auto_note = None
-    if auto_close and action == "EXIT_NOW" and not aligned and conf >= alert_conf_min:
-        res_close = close_position_by_ticket(ticket, comment="AI-PosReview")
-        if res_close.get("success"):
-            auto_note = f"Posisi ditutup otomatis oleh Review AI Berkala di {res_close.get('price')}"
-    elif (auto_move_bep and action in ("MOVE_BEP", "EXIT_NOW")
-          and conf >= alert_conf_min and current_r >= min_bep_r and not sl_already_better):
-        res_bep = modify_position_bep(ticket)
-        if res_bep.get("success") and not res_bep.get("already_set"):
-            auto_note = f"SL otomatis digeser ke BEP ({res_bep.get('new_sl')})"
+    wants_auto_close = bool(auto_close and action == "EXIT_NOW" and not aligned and conf >= alert_conf_min)
+    wants_auto_bep = bool(
+        auto_move_bep and action in ("MOVE_BEP", "EXIT_NOW")
+        and conf >= alert_conf_min and current_r >= min_bep_r and not sl_already_better
+    )
+    if wants_auto_close or wants_auto_bep:
+        snap_vol = snapshot_pos.get("volume")
+        live_vol = live_pos.get("volume")
+        volume_changed = (
+            snap_vol is not None and live_vol is not None
+            and abs(float(live_vol) - float(snap_vol)) > 1e-8
+        )
+        try:
+            tick_fresh = bool(is_market_open(str(live_pos.get("symbol") or "")))
+        except Exception:
+            tick_fresh = False
+
+        if volume_changed:
+            auto_note = f"Aksi otomatis dilewati (volume berubah {snap_vol} -> {live_vol} lot)"
+        elif not tick_fresh:
+            auto_note = "Aksi otomatis dilewati (pasar tutup / tick tidak segar)"
+        elif wants_auto_close:
+            res_close = close_position_by_ticket(ticket, comment="AI-PosReview")
+            if res_close.get("success"):
+                auto_note = f"Posisi ditutup otomatis oleh Review AI Berkala di {res_close.get('price')}"
+        elif wants_auto_bep:
+            res_bep = modify_position_bep(ticket)
+            if res_bep.get("success") and not res_bep.get("already_set"):
+                auto_note = f"SL otomatis digeser ke BEP ({res_bep.get('new_sl')})"
 
     should_notify = (
         notify_aligned

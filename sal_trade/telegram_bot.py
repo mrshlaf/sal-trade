@@ -1207,16 +1207,29 @@ def format_daily_report(summary: dict, title: str, *, deals: Optional[dict] = No
 
 
 def send_daily_report(bot: TelegramBot, day, *, title: str = "LAPORAN HARIAN", attach: bool = True):
-    """Sends the summary card for local `day` plus the CSV/decision logs."""
-    from sal_trade.telemetry_logger import daily_summary, CSV_PATH
+    """Sends the summary card for local `day` plus unified decision summary and CSV/decision logs."""
+    from sal_trade.telemetry_logger import daily_summary, CSV_PATH, SIGNAL_LOG_PATH
+    from sal_trade.decision_report import read_decision_report
     cfg = load_config()
     zone = cfg.get("daily_timezone", "Asia/Jakarta")
     try:
         deals = get_day_deals_summary(day, bot_magics(cfg))
     except MT5DataError:
         deals = None
-    bot.send_message(format_daily_report(daily_summary(day, zone), title, deals=deals),
-                     reply_markup=bot.get_main_keyboard())
+    text = format_daily_report(daily_summary(day, zone), title, deals=deals)
+    try:
+        dec = read_decision_report(SIGNAL_LOG_PATH)
+        top = ", ".join(f"{r} ({c})" for r, c in dec["reasons"].most_common(3)) or "-"
+        text += (
+            f"\n🧭 *Keputusan Entry Terpadu*: `{dec.get('final_count', 0)}` final · "
+            f"`{dec.get('data_wait_only', 0)}` tunggu data · "
+            f"`{dec.get('unresolved_pending', 0)}` pending · "
+            f"`{dec['decisions'].get('EXECUTED', 0)}` executed\n"
+            f"• *Alasan Teratas*: `{_safe_md_value(top)}`"
+        )
+    except (FileNotFoundError, OSError, ValueError):
+        pass
+    bot.send_message(text, reply_markup=bot.get_main_keyboard())
     if attach:
         try:
             if os.path.getsize(CSV_PATH) > 0:

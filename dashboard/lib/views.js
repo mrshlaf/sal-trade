@@ -97,6 +97,11 @@ export function dashboardPage() {
         <strong id="live-open-count" class="live-value">—</strong>
         <span id="live-filter-sub" class="live-sub">—</span>
       </div>
+      <div class="live-card">
+        <span class="live-label">Keputusan Entry (Terpadu)</span>
+        <strong id="live-decisions-summary" class="live-value">—</strong>
+        <span id="live-decisions-sub" class="live-sub">—</span>
+      </div>
     </section>
 
     <section id="open-positions-section" class="history" aria-labelledby="open-title" hidden>

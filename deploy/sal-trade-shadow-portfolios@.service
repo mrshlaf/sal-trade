@@ -1,0 +1,11 @@
+[Unit]
+Description=Sal-Trade read-only multi-portfolio shadow evaluator (%i)
+After=mt5-terminal.service
+Requires=mt5-terminal.service
+
+[Service]
+Type=oneshot
+User=%i
+WorkingDirectory=/home/%i/.local/share/sal-trade-shadow/current
+ExecStart=/usr/bin/bash deploy/run-shadow-portfolios.sh
+UMask=0077

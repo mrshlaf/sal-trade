@@ -45,6 +45,16 @@ Dokumen ini merangkum implementasi lengkap dari rencana audit [`research_reports
 - `scripts/shadow_portfolios.py` dan subcommand `scripts/research_walkforward.py compare-portfolio` menjalankan 7 portofolio pembanding terisolasi (tanpa impor `broker` maupun panggilan `order_send`).
 - Hook P3 (`tier_a_110_enabled: false`): grade A dibatasi `min(ai_risk_pct, 1.10, ceiling, 1.50)` — tidak pernah menaikkan permintaan AI yang lebih rendah; grade B maks `1.00%`; grade C ditolak.
 
+## Pembaruan Putaran 2 (Pengetatan & Otomasi Shadow VPS)
+- **Rekonfirmasi aksi otomatis (`sal_trade/engine.py`)**: `_apply_periodic_review_result()` memeriksa perubahan volume posisi dan kesegaran tick (`is_market_open`) **hanya** saat aksi otomatis benar-benar diminta (`EXIT_NOW` / `MOVE_BEP`), sehingga review `HOLD` yang searah saat pasar tutup tetap senyap tanpa spam Telegram.
+- **Revalidasi sinyal terlambat (`sal_trade/engine.py`)**: Flag `experiments.revalidate_late_signals` (default `false` di live) menolak sinyal berumur `> 180s` jika kuotasi tidak segar, harga menembus `ema_fast`, drift melebihi `max_entry_drift_r`, atau spread melewati `max_spread_to_sl`.
+- **Fallback `risk_cap_usc` (`sal_trade/engine.py`)**: `capture_signal()` mengisi `risk_cap_usc` dari `dynamic_risk_cap()` / `available_budget_usc` meskipun `lot_sizing` belum terhitung (misal pada penolakan AI).
+- **Sinkronisasi Telegram & Dashboard (`sal_trade/telegram_bot.py`, `dashboard/`)**: `send_daily_report()` menambahkan ringkasan `Keputusan Entry Terpadu` dari `read_decision_report()`; dashboard menampilkan kartu ke-4 **`Keputusan Entry (Terpadu)`** (`#live-decisions-summary`).
+- **Matriks stres 4 sel & jadwal harian VPS (`sal_trade/replay.py`, `scripts/shadow_portfolios.py`, `scripts/research_walkforward.py`, `deploy/`)**:
+  - `replay_portfolio()` menghitung `weekday_active_hours`, `weekend_active_hours`, `weekday_fills_per_100h`, `weekend_fills_per_100h`, dan `by_session` (`ASIAN`, `LONDON`, `LONDON_NY_OVERLAP`, `NEW_YORK`, `PACIFIC_TRANSITION`).
+  - `shadow_portfolios.py` menambah `--ai-decisions` (JSON / `signal_decisions.csv`), `--fetch-and-run --days N` (ekspor M1 tertutup inkremental + fallback `OBSERVED_COST_PROFILE`), matriks stres 4 sel (`base_10x_0m`, `cost_15x_0m`, `delay_10x_1m`, `stress_15x_1m`), serta gerbang `cost_15x_ok` dan `delay_1m_ok`.
+  - Unit systemd `sal-trade-shadow-portfolios@.service` + `.timer` (`01:15:00 UTC`, harian) dan `deploy/run-shadow-portfolios.sh` mengotomatiskan pengumpulan bukti 6–8 minggu secara read-only.
+
 ## Pengujian Lokal
-- `tests/test_audit_plan_20261220.py` memverifikasi seluruh kasus penerimaan P0–P3 dan mereplay 1.582 `decision_id` dari ekstrak audit (`1.555` final, `17` data-wait, `10` pending, `44` executed, `0` `SETUP_READY`).
+- `tests/test_audit_plan_20261220.py` memverifikasi seluruh kasus penerimaan P0–P3 (termasuk persistensi restart, lintas tengah malam WIB, retry idempoten, posisi tanpa SL, status histori `partial`, perubahan volume/tick basi pada review berkala, `revalidate_late_signals`, `send_daily_report`, matriks 4 sel, dan loader CSV `--ai-decisions`) serta mereplay 1.582 `decision_id` ekstrak audit (`1.555` final, `17` data-wait, `10` pending, `44` executed, `0` `SETUP_READY`).
 - `research_reports/audit_plan_20261220/probes.py` mengonfirmasi seluruh probe kegagalan sebelumnya sudah teratasi.

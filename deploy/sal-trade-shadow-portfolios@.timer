@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Sal-Trade multi-portfolio shadow evaluation daily (%i)
+
+[Timer]
+OnCalendar=*-*-* 01:15:00 UTC
+Persistent=true
+Unit=sal-trade-shadow-portfolios@%i.service
+
+[Install]
+WantedBy=timers.target

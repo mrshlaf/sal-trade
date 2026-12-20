@@ -1282,6 +1282,30 @@ def replay_portfolio(
         close_dd = max(close_dd, pk - eq)
     active_hours = len(active_hour_set)
     sym_hours = len(active_sym_hour_set)
+    weekday_hours = sum(1 for h in active_hour_set if h.weekday() < 5)
+    weekend_hours = active_hours - weekday_hours
+    weekday_trades = sum(1 for t in trades if t["weekday"])
+    weekend_trades = len(trades) - weekday_trades
+
+    def _session_label(hour_utc: int) -> str:
+        if 12 <= hour_utc < 16:
+            return "LONDON_NY_OVERLAP"
+        if 7 <= hour_utc < 12:
+            return "LONDON"
+        if 16 <= hour_utc < 21:
+            return "NEW_YORK"
+        if 0 <= hour_utc < 7:
+            return "ASIAN"
+        return "PACIFIC_TRANSITION"
+
+    by_session = {}
+    for t in trades:
+        sess = _session_label(int(t["hour_utc"]))
+        bucket = by_session.setdefault(sess, {"trades": 0, "wins": 0, "net_pnl_usc": 0.0})
+        bucket["trades"] += 1
+        bucket["wins"] += int(t["net_pnl_usc"] > 0)
+        bucket["net_pnl_usc"] = round(bucket["net_pnl_usc"] + float(t["net_pnl_usc"]), 4)
+
     return {
         "model": "multi_symbol_portfolio_replay_v1",
         "summary": {
@@ -1294,12 +1318,17 @@ def replay_portfolio(
             "closed_trade_max_drawdown_usc": round(close_dd, 4),
             "mtm_max_drawdown_usc": round(mtm_max_dd, 4),
             "active_portfolio_hours": active_hours,
+            "weekday_active_hours": weekday_hours,
+            "weekend_active_hours": weekend_hours,
             "active_symbol_hours": sym_hours,
             "fills_per_100_active_hours": round(100.0 * len(trades) / active_hours, 2) if active_hours else 0.0,
             "fills_per_100_symbol_hours": round(100.0 * len(trades) / sym_hours, 2) if sym_hours else 0.0,
-            "weekday_trades": sum(1 for t in trades if t["weekday"]),
-            "weekend_trades": sum(1 for t in trades if not t["weekday"]),
+            "weekday_fills_per_100h": round(100.0 * weekday_trades / weekday_hours, 2) if weekday_hours else 0.0,
+            "weekend_fills_per_100h": round(100.0 * weekend_trades / weekend_hours, 2) if weekend_hours else 0.0,
+            "weekday_trades": weekday_trades,
+            "weekend_trades": weekend_trades,
             "extra_symbol_trades": sum(1 for t in trades if t["extra_symbol"]),
+            "by_session": by_session,
             "daily_loss_escalations": daily_loss_escalations,
             "risk_breaches": risk_breaches,
             "duplicate_orders": duplicate_orders,

@@ -1,8 +1,9 @@
 """Independent read-only multi-portfolio shadow comparator (P2/P3).
 
-This module MUST NEVER import order execution or call mt5.order_send / live AI quota.
-Compares frozen candidate portfolios over identical candles, quotes, costs, and
-optional cached AI decisions (tagging missing AI rows explicitly as AI_UNOBSERVED):
+Strictly read-only: never imports execution modules, sends orders, posts Telegram,
+or calls paid AI APIs. Compares frozen candidate portfolios over identical closed
+candles, quotes, costs, and optional cached AI decisions (missing AI entries are
+tagged explicitly as AI_UNOBSERVED):
   1. control_live_legacy     : 8 core symbols, soft cap baseline reference
   2. control_strict          : 8 core symbols, P0 strict caps (B<=1.0%, A<=1.5%)
   3. h1_priority             : 8 core symbols, H1-aligned priority ordering
@@ -17,8 +18,8 @@ from __future__ import annotations
 import argparse
 import copy
 import csv
+from datetime import datetime, timedelta, timezone
 import json
-import math
 from pathlib import Path
 import sys
 from typing import Any, Dict, List, Optional
@@ -36,6 +37,15 @@ CORE_SYMBOLS = (
     "BTCUSDc", "ETHUSDc", "USOILc", "UKOILc",
     "XAUUSDc", "EURUSDc", "GBPUSDc", "USDJPYc",
 )
+EXTRA_CANDIDATES = ("AUDUSDc", "GBPJPYc")
+PORTFOLIO_SYMBOLS = CORE_SYMBOLS + EXTRA_CANDIDATES
+STRESS_CONDITIONS = (
+    ("base_10x_0m", 1.0, 0),
+    ("cost_15x_0m", 1.5, 0),
+    ("delay_10x_1m", 1.0, 1),
+    ("stress_15x_1m", 1.5, 1),
+)
+SESSIONS = ("ASIAN", "LONDON", "LONDON_NY_OVERLAP", "NEW_YORK", "PACIFIC_TRANSITION")
 
 PROMOTION_GATES = {
     "min_weeks": 6,
@@ -48,7 +58,19 @@ PROMOTION_GATES = {
 
 def portfolio_definitions(base_config: dict) -> Dict[str, Dict[str, Any]]:
     """Returns frozen independent portfolio configurations sharing identical base rules."""
+    from sal_trade.cost_settings import OBSERVED_COST_PROFILE
+
     base = copy.deepcopy(base_config)
+    tc = base.setdefault("trade_costs", {"require_configured": True, "default": {}, "symbols": {}})
+    tc["require_configured"] = True
+    tc_syms = tc.setdefault("symbols", {})
+    for sym in PORTFOLIO_SYMBOLS:
+        if sym not in tc_syms:
+            tc_syms[sym] = copy.deepcopy(
+                OBSERVED_COST_PROFILE["symbols"].get(sym, OBSERVED_COST_PROFILE["default"])
+            )
+    if not tc.get("default"):
+        tc["default"] = copy.deepcopy(OBSERVED_COST_PROFILE["default"])
     base.setdefault("quant_trend", {})["retest_enabled"] = False
     base.setdefault("dynamic_lot_sizing", {}).update(
         enabled=True, risk_pct=1.5, grade_a_max_risk_pct=1.5, grade_b_max_risk_pct=1.0,
@@ -134,6 +156,55 @@ def portfolio_definitions(base_config: dict) -> Dict[str, Dict[str, Any]]:
     }
 
 
+def load_ai_decisions(path: Path) -> Dict[tuple, Dict[str, Any]]:
+    """Loads cached AI decisions from JSON dict/list or signal_decisions.csv (read-only)."""
+    if not path or not path.exists():
+        return {}
+    mapping: Dict[tuple, Dict[str, Any]] = {}
+    if path.suffix.lower() == ".json":
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            for item in data:
+                if isinstance(item, dict) and item.get("symbol") and item.get("time"):
+                    mapping[(str(item["symbol"]), str(item["time"]))] = item
+        elif isinstance(data, dict):
+            for key, item in data.items():
+                if not isinstance(item, dict):
+                    continue
+                if "|" in str(key):
+                    sym, stamp = str(key).split("|", 1)
+                    mapping[(sym, stamp)] = item
+                elif item.get("symbol") and item.get("time"):
+                    mapping[(str(item["symbol"]), str(item["time"]))] = item
+        return mapping
+
+    # CSV (signal_decisions.csv): retain only explicit AI outcomes per (symbol, candle).
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
+        for row in csv.DictReader(handle):
+            sym = str(row.get("symbol") or "").strip()
+            stamp = str(row.get("time") or row.get("candle_time") or "").strip()
+            ai_status = str(row.get("ai_status") or "").strip().lower()
+            if not sym or not stamp or ai_status not in ("approved", "rejected"):
+                continue
+            try:
+                conf = float(row["ai_confidence"]) if str(row.get("ai_confidence") or "").strip() else None
+            except (TypeError, ValueError):
+                conf = None
+            raw_risk = row.get("ai_risk_pct")
+            try:
+                risk_pct = float(raw_risk) if raw_risk not in (None, "") else None
+            except (TypeError, ValueError):
+                risk_pct = None
+            quality = str(row.get("ai_quality") or "").strip().upper() or ("B" if ai_status == "approved" else "C")
+            mapping[(sym, stamp)] = {
+                "approved": ai_status == "approved",
+                "confidence": conf,
+                "quality": quality,
+                "risk_pct": risk_pct,
+            }
+    return mapping
+
+
 def _trade_key(t: dict) -> tuple:
     return (t["symbol"], t["entry_time"], t["direction"])
 
@@ -177,6 +248,8 @@ def evaluate_promotion_gates(
     defn: dict,
     base_res: dict,
     control_res: dict,
+    cost_res: dict,
+    delay_res: dict,
     stress_res: dict,
     stress_control_res: dict,
 ) -> Dict[str, Any]:
@@ -209,6 +282,8 @@ def evaluate_promotion_gates(
         "net_positive": s["net_pnl_usc"] > 0,
         "profit_factor": pf is not None and pf >= PROMOTION_GATES["min_profit_factor"],
         "drawdown_ok": s["closed_trade_max_drawdown_usc"] <= cs["closed_trade_max_drawdown_usc"] + 1e-9,
+        "cost_15x_ok": cost_res["summary"]["net_pnl_usc"] > 0,
+        "delay_1m_ok": delay_res["summary"]["net_pnl_usc"] > 0,
         "stress_positive": ss["net_pnl_usc"] > 0 and ss["net_pnl_usc"] >= scs["net_pnl_usc"],
         "bootstrap_above_zero": (boot["p025"] > 0) if name != "control_strict" else True,
         "zero_safety_breaches": s["risk_breaches"] == 0 and s["duplicate_orders"] == 0,
@@ -235,37 +310,44 @@ def run_comparison(
     ai_decisions: Optional[dict] = None,
     portfolios: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """Runs all selected portfolios under baseline and 1.5x-cost + 1-bar-delay stress."""
+    """Runs all selected portfolios across the full 4-cell cost/delay stress matrix."""
     defs = portfolio_definitions(base_config)
     selected = portfolios or list(defs.keys())
-    results = {}
-    stress_results = {}
+    matrix: Dict[str, Dict[str, dict]] = {label: {} for label, _, _ in STRESS_CONDITIONS}
     for name in selected:
         if name not in defs:
             raise ValueError(f"Unknown shadow portfolio: {name}")
         d = defs[name]
-        results[name] = replay_portfolio(
-            symbol_frames, specs, d["config"], start=start, end=end,
-            core_symbols=d["core_symbols"], extra_symbols=d["extra_symbols"],
-            h1_priority=d["h1_priority"], audusd_conditional=d["audusd_conditional"],
-            tier_a_110=d["tier_a_110"], cost_multiplier=1.0, delay_bars=0,
-            ai_decisions=ai_decisions,
-        )
-        stress_results[name] = replay_portfolio(
-            symbol_frames, specs, d["config"], start=start, end=end,
-            core_symbols=d["core_symbols"], extra_symbols=d["extra_symbols"],
-            h1_priority=d["h1_priority"], audusd_conditional=d["audusd_conditional"],
-            tier_a_110=d["tier_a_110"], cost_multiplier=1.5, delay_bars=1,
-            ai_decisions=ai_decisions,
-        )
-    ctrl_key = "control_strict" if "control_strict" in results else selected[0]
+        for label, mult, delay in STRESS_CONDITIONS:
+            matrix[label][name] = replay_portfolio(
+                symbol_frames, specs, d["config"], start=start, end=end,
+                core_symbols=d["core_symbols"], extra_symbols=d["extra_symbols"],
+                h1_priority=d["h1_priority"], audusd_conditional=d["audusd_conditional"],
+                tier_a_110=d["tier_a_110"], cost_multiplier=mult, delay_bars=delay,
+                ai_decisions=ai_decisions,
+            )
+    ctrl_key = "control_strict" if "control_strict" in matrix["base_10x_0m"] else selected[0]
     gates = {
         name: evaluate_promotion_gates(
-            name, defs[name], results[name], results[ctrl_key], stress_results[name], stress_results[ctrl_key],
+            name,
+            defs[name],
+            matrix["base_10x_0m"][name],
+            matrix["base_10x_0m"][ctrl_key],
+            matrix["cost_15x_0m"][name],
+            matrix["delay_10x_1m"][name],
+            matrix["stress_15x_1m"][name],
+            matrix["stress_15x_1m"][ctrl_key],
         )
         for name in selected
     }
-    return {"baseline": results, "stress_15x_delay1": stress_results, "gates": gates, "control": ctrl_key}
+    return {
+        "baseline": matrix["base_10x_0m"],
+        "cost_15x_0m": matrix["cost_15x_0m"],
+        "delay_10x_1m": matrix["delay_10x_1m"],
+        "stress_15x_delay1": matrix["stress_15x_1m"],
+        "gates": gates,
+        "control": ctrl_key,
+    }
 
 
 def _load_data_dir(data_dir: Path):
@@ -280,33 +362,91 @@ def _load_data_dir(data_dir: Path):
     return frames, specs
 
 
+def fetch_incremental_mt5_data(data_dir: Path, config: dict, *, days: int = 14) -> List[str]:
+    """Read-only incremental closed-M1 export + spec refresh for all portfolio symbols."""
+    import MetaTrader5 as mt5
+    from scripts.export_mt5_candles import export_candles
+    from scripts.research_walkforward import research_spec
+
+    data_dir.mkdir(parents=True, exist_ok=True)
+    end = datetime.now(timezone.utc).replace(second=0, microsecond=0) - timedelta(minutes=1)
+    fetched = []
+    for sym in PORTFOLIO_SYMBOLS:
+        out_csv = data_dir / f"candles_{sym}.csv"
+        spec_path = data_dir / f"spec_{sym}.json"
+        start = end - timedelta(days=days)
+        existing = None
+        if out_csv.exists() and out_csv.stat().st_size > 0:
+            try:
+                existing = pd.read_csv(out_csv)
+                if not existing.empty and "date" in existing.columns:
+                    last_dt = pd.to_datetime(existing["date"], utc=True).max()
+                    if pd.notna(last_dt):
+                        start = max(start, (last_dt - timedelta(hours=2)).to_pydatetime())
+            except Exception:
+                existing = None
+        tmp_csv = data_dir / f".tmp_{sym}.csv"
+        try:
+            if (end - start).total_seconds() >= 120:
+                export_candles(mt5, config, sym, "1m", start, end, tmp_csv)
+                new_df = pd.read_csv(tmp_csv)
+                if existing is not None and not existing.empty:
+                    merged = pd.concat([existing, new_df], ignore_index=True)
+                    merged = merged.drop_duplicates("date").sort_values("date").reset_index(drop=True)
+                else:
+                    merged = new_df.drop_duplicates("date").sort_values("date").reset_index(drop=True)
+                merged.to_csv(out_csv, index=False)
+            spec, _ = research_spec(mt5, config, sym)
+            spec["base_minutes"] = 1
+            spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+            if out_csv.exists() and spec_path.exists():
+                fetched.append(sym)
+        except Exception as err:
+            print(f"[shadow_portfolios] skip {sym}: {type(err).__name__}: {err}", flush=True)
+        finally:
+            if tmp_csv.exists():
+                tmp_csv.unlink()
+    return fetched
+
+
 def write_outputs(out_dir: Path, report: Dict[str, Any]) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     summary_rows = []
     for name, res in report["baseline"].items():
         s = res["summary"]
+        cs = report["cost_15x_0m"][name]["summary"]
+        ds = report["delay_10x_1m"][name]["summary"]
         ss = report["stress_15x_delay1"][name]["summary"]
         g = report["gates"][name]
-        summary_rows.append({
+        by_sess = s.get("by_session") or {}
+        row = {
             "portfolio": name,
             "trades": s["closed_trades"],
             "added": g["added_vs_control"],
             "displaced": g["displaced_vs_control"],
             "net_extra": g["net_extra_trades"],
             "fills_per_100h": s["fills_per_100_active_hours"],
+            "weekday_fills_100h": s.get("weekday_fills_per_100h", 0.0),
+            "weekend_fills_100h": s.get("weekend_fills_per_100h", 0.0),
             "freq_gain_pct": g["freq_gain_pct"],
             "net_pnl_usc": s["net_pnl_usc"],
             "pf": s["profit_factor"],
             "close_dd_usc": s["closed_trade_max_drawdown_usc"],
             "mtm_dd_usc": s["mtm_max_drawdown_usc"],
-            "stress_net_usc": ss["net_pnl_usc"],
+            "cost_15x_usc": cs["net_pnl_usc"],
+            "delay_1m_usc": ds["net_pnl_usc"],
+            "stress_15x_1m_usc": ss["net_pnl_usc"],
+            "without_best_week_usc": g["bootstrap"]["without_best_week_usc"],
             "boot_p025": g["bootstrap"]["p025"],
             "boot_p975": g["bootstrap"]["p975"],
             "risk_breaches": s["risk_breaches"],
             "duplicate_orders": s["duplicate_orders"],
             "ai_unobserved": s["ai_unobserved_trades"],
             "ready_for_demo": g["ready_for_demo"],
-        })
+        }
+        for sess in SESSIONS:
+            row[f"sess_{sess.lower()}_usc"] = (by_sess.get(sess) or {}).get("net_pnl_usc", 0.0)
+        summary_rows.append(row)
     with (out_dir / "portfolio_summary.csv").open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(summary_rows[0].keys()))
         writer.writeheader()
@@ -314,10 +454,13 @@ def write_outputs(out_dir: Path, report: Dict[str, Any]) -> None:
     (out_dir / "portfolio_report.json").write_text(
         json.dumps(
             {
+                "updated_at_utc": datetime.now(timezone.utc).isoformat(),
                 "control": report["control"],
                 "promotion_gates": PROMOTION_GATES,
                 "gates": report["gates"],
                 "baseline_summary": {k: v["summary"] for k, v in report["baseline"].items()},
+                "cost_15x_summary": {k: v["summary"] for k, v in report["cost_15x_0m"].items()},
+                "delay_1m_summary": {k: v["summary"] for k, v in report["delay_10x_1m"].items()},
                 "stress_summary": {k: v["summary"] for k, v in report["stress_15x_delay1"].items()},
             },
             indent=2,
@@ -332,6 +475,9 @@ def main(argv=None) -> int:
     parser.add_argument("--data-dir", type=Path, required=True, help="Directory with candles_*.csv and spec_*.json")
     parser.add_argument("--config", type=Path, default=ROOT / "sal_trade" / "config.json")
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--ai-decisions", type=Path, default=None, help="Optional cached AI JSON or signal_decisions.csv")
+    parser.add_argument("--fetch-and-run", action="store_true", help="Read-only incremental MT5 M1 export before running")
+    parser.add_argument("--days", type=int, default=14, help="Lookback days for initial --fetch-and-run export")
     parser.add_argument("--start", default=None)
     parser.add_argument("--end", default=None)
     parser.add_argument("--portfolios", nargs="*", default=None)
@@ -340,10 +486,17 @@ def main(argv=None) -> int:
     from sal_trade.credentials import load_config_file
 
     base_cfg = load_config_file(args.config)
+    if args.fetch_and_run:
+        fetched = fetch_incremental_mt5_data(args.data_dir, base_cfg, days=args.days)
+        print(f"Incremental read-only MT5 export ready for {len(fetched)}/{len(PORTFOLIO_SYMBOLS)} symbols", flush=True)
     frames, specs = _load_data_dir(args.data_dir)
     if not frames:
         parser.error("No candles_*.csv + spec_*.json found in --data-dir")
-    report = run_comparison(frames, specs, base_cfg, start=args.start, end=args.end, portfolios=args.portfolios)
+    ai_map = load_ai_decisions(args.ai_decisions) if args.ai_decisions else None
+    report = run_comparison(
+        frames, specs, base_cfg, start=args.start, end=args.end,
+        ai_decisions=ai_map, portfolios=args.portfolios,
+    )
     write_outputs(args.output_dir, report)
     print(f"Saved {len(report['baseline'])} shadow portfolio comparisons to {args.output_dir}")
     for name, g in report["gates"].items():
@@ -351,6 +504,8 @@ def main(argv=None) -> int:
         ss = report["stress_15x_delay1"][name]["summary"]
         print(
             f"  {name:<24} trades={s['closed_trades']:>4} net={s['net_pnl_usc']:>+8.2f} USC "
+            f"cost1.5={report['cost_15x_0m'][name]['summary']['net_pnl_usc']:>+8.2f} "
+            f"delay1={report['delay_10x_1m'][name]['summary']['net_pnl_usc']:>+8.2f} "
             f"stress={ss['net_pnl_usc']:>+8.2f} ready={g['ready_for_demo']}"
         )
     return 0

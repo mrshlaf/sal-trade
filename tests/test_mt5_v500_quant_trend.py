@@ -1195,6 +1195,7 @@ class LineByLineAuditFixTests(unittest.TestCase):
         with patch.object(engine, "load_config", return_value=cfg), \
              patch.object(engine, "get_open_positions", return_value=[pos_profit]), \
              patch.object(engine, "get_current_quote", return_value={"digits": 2}), \
+             patch.object(engine, "is_market_open", return_value=True), \
              patch.object(engine, "get_multi_timeframe_ohlcv", return_value={}), \
              patch.object(engine, "get_position_tracking", return_value={"initial_risk": 500.0}), \
              patch("sal_trade.signal_features.get_entry_feature_by_ticket", return_value={"rsi": "41.0", "adx": "28.0", "rvol": "1.1", "htf_bias": "BEARISH"}):
