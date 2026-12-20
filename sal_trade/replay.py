@@ -836,9 +836,26 @@ def replay_portfolio(
     complete_tfs = {}
     tf_close_ns = {}
     bar_index = {}
+    pre_candidates = {}
     all_times = set()
     base_minutes = None
     costs_by_sym = {}
+
+    qt_strat = strategy.QuantTrendStrategy(config=cfg) if hasattr(strategy, "QuantTrendStrategy") else None
+    if qt_strat is None:
+        from sal_trade.ft_strategy import QuantTrendStrategy as _QTS
+        qt_strat = _QTS(config=cfg)
+    min_ts_margin = float(qt_cfg.get("min_trend_strength", 0.48)) - 0.01
+    min_rvol_margin = float(qt_cfg.get("min_volume_ratio", 1.0)) - 1e-6
+    rsi_l_lo = float(qt_cfg.get("rsi_long_min", 45.0)) - 1.0
+    rsi_l_hi = float(qt_cfg.get("rsi_long_max", 72.0)) + 1.0
+    rsi_s_lo = float(qt_cfg.get("rsi_short_min", 28.0)) - 1.0
+    rsi_s_hi = float(qt_cfg.get("rsi_short_max", 55.0)) + 1.0
+    qt_sig_key = (
+        qt_cfg.get("ema_fast", 20), qt_cfg.get("ema_slow", 50),
+        qt_cfg.get("rsi_period", 14), qt_cfg.get("atr_period", 14),
+        min_ts_margin, min_rvol_margin, rsi_l_lo, rsi_l_hi, rsi_s_lo, rsi_s_hi,
+    )
 
     for sym in ordered_symbols:
         spec = specs[sym]
@@ -863,6 +880,33 @@ def replay_portfolio(
             b_idx = {ts: records[idx] for idx, ts in enumerate(dates_list)}
             if tf_cache is not None:
                 tf_cache[sym] = (df, c_tfs, closes_map, b_idx, dates_list)
+        cand_key = ("__prescreen__", sym, qt_sig_key)
+        cand_set = tf_cache.get(cand_key) if tf_cache is not None else None
+        if cand_set is None:
+            m15_full = c_tfs.get("15m")
+            if m15_full is not None and len(m15_full) >= 55:
+                ind = qt_strat.populate_indicators(m15_full, {"pair": sym})
+                ts_ok = ind["trend_strength"].fillna(0.0) >= min_ts_margin
+                rvol_ok = ind["rvol"].fillna(-1.0) >= min_rvol_margin
+                long_ok = (
+                    (ind["ema_fast"] > ind["ema_slow"])
+                    & (ind["close"] > ind["ema_fast"])
+                    & (ind["rsi"] >= rsi_l_lo)
+                    & (ind["rsi"] <= rsi_l_hi)
+                )
+                short_ok = (
+                    (ind["ema_fast"] < ind["ema_slow"])
+                    & (ind["close"] < ind["ema_fast"])
+                    & (ind["rsi"] >= rsi_s_lo)
+                    & (ind["rsi"] <= rsi_s_hi)
+                )
+                mask = (ts_ok & rvol_ok & (long_ok | short_ok)).to_numpy()
+                cand_set = {int(i) for i in np.flatnonzero(mask)}
+            else:
+                cand_set = set()
+            if tf_cache is not None:
+                tf_cache[cand_key] = cand_set
+        pre_candidates[sym] = cand_set
         validated[sym] = df
         complete_tfs[sym] = c_tfs
         tf_close_ns[sym] = closes_map
@@ -1178,6 +1222,8 @@ def replay_portfolio(
                     if bar_close + np.timedelta64(15, "m") <= cutoff or last_signal_candle.get(sym) == bar_close:
                         continue
                     last_signal_candle[sym] = bar_close
+                    if (sig_end - 1) not in pre_candidates[sym]:
+                        continue
                     spec = specs[sym]
                     spread = bar_spread(rows_now[sym], spec)
                     cache_key = (sym, str(bar_close), round(spread, 10)) if setup_cache is not None else None
