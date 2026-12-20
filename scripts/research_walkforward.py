@@ -700,6 +700,19 @@ def compare(args):
     return 0 if results else 2
 
 
+def compare_portfolio(args):
+    from scripts.shadow_portfolios import main as portfolio_main
+
+    cli = ["--data-dir", str(args.data_dir), "--config", str(args.config), "--output-dir", str(args.output_dir)]
+    if args.start:
+        cli.extend(["--start", args.start])
+    if args.end:
+        cli.extend(["--end", args.end])
+    if args.portfolios:
+        cli.extend(["--portfolios", *args.portfolios])
+    return portfolio_main(cli)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -731,11 +744,20 @@ def main(argv=None):
     c.add_argument("--warmup-days", type=int, default=60)
     c.add_argument("--jobs", type=int, default=max(1, min(12, (os.cpu_count() or 2) - 2)))
     c.add_argument("--output-dir")
+    cp = sub.add_parser("compare-portfolio", help="Shared multi-symbol portfolio comparison (offline, no orders)")
+    cp.add_argument("--data-dir", required=True)
+    cp.add_argument("--config", default=str(CONFIG_PATH))
+    cp.add_argument("--output-dir", default=str(ROOT / "research_reports" / datetime.now().strftime("pf_%Y%m%d_%H%M%S")))
+    cp.add_argument("--start")
+    cp.add_argument("--end")
+    cp.add_argument("--portfolios", nargs="*")
     args = parser.parse_args(argv)
     if args.command == "fetch":
         return fetch(args.symbols, args.days, args.out_dir, connect=args.connect)
     if args.command == "compare":
         return compare(args)
+    if args.command == "compare-portfolio":
+        return compare_portfolio(args)
     return run(args)
 
 

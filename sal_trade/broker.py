@@ -280,6 +280,8 @@ def execute_order(symbol: str, direction: str, volume: float, sl: float, tp: flo
                                .to_integral_value(rounding=ROUND_DOWN) * step_decimal)
                 if scaled < minimum:
                     dyn_cfg = cfg.get("dynamic_lot_sizing", {})
+                    if dyn_cfg.get("hard_risk_pct_cap", False):
+                        raise ValueError(f"Scaled volume below broker minimum {minimum} under strict equity risk cap")
                     raw_max = dyn_cfg.get("max_risk_usc")
                     if raw_max is None:
                         raw_max = cfg.get("max_loss_per_trade_usc", 25.0)
@@ -467,7 +469,15 @@ def execute_order(symbol: str, direction: str, volume: float, sl: float, tp: flo
         log_warning("broker.fill_risk", "Fill risk unavailable; retained validated request estimate")
 
     projected_risk = risk_info.get("risk_usc") if isinstance(risk_info, dict) else None
+    risk_limit_usc = risk_info.get("risk_limit_usc") if isinstance(risk_info, dict) else None
     actual_net_risk = fill_net_outcomes["risk_usc"] if fill_net_outcomes else fill_risk
+    risk_limit_breached = bool(
+        isinstance(risk_limit_usc, (int, float))
+        and math.isfinite(risk_limit_usc)
+        and isinstance(actual_net_risk, (int, float))
+        and math.isfinite(actual_net_risk)
+        and float(actual_net_risk) > float(risk_limit_usc) + 1e-9
+    )
     risk_variance = None
     if (isinstance(projected_risk, (int, float)) and math.isfinite(projected_risk)
             and isinstance(actual_net_risk, (int, float)) and math.isfinite(actual_net_risk)):
@@ -479,6 +489,12 @@ def execute_order(symbol: str, direction: str, volume: float, sl: float, tp: flo
                 f"(projected {float(projected_risk):.2f} -> actual {float(actual_net_risk):.2f})",
                 extra={"symbol": resolved, "ticket": getattr(result, "order", None)},
             )
+    if risk_limit_breached:
+        log_error(
+            "broker.risk_limit_breached",
+            f"{resolved} post-fill actual risk {float(actual_net_risk):.2f} USC exceeds limit {float(risk_limit_usc):.2f} USC",
+            extra={"symbol": resolved, "ticket": getattr(result, "order", None)},
+        )
 
     return {
         "success": True,
@@ -503,6 +519,8 @@ def execute_order(symbol: str, direction: str, volume: float, sl: float, tp: flo
         "net_rr_basis": "actual_fill_estimate" if fill_net_outcomes else "validated_quote_before_fill",
         "projected_risk_usc": round(float(projected_risk), 4) if isinstance(projected_risk, (int, float)) and math.isfinite(projected_risk) else None,
         "fill_net_risk_usc": fill_net_outcomes["risk_usc"] if fill_net_outcomes else None,
+        "risk_limit_usc": round(float(risk_limit_usc), 4) if isinstance(risk_limit_usc, (int, float)) and math.isfinite(risk_limit_usc) else None,
+        "risk_limit_breached": risk_limit_breached,
         "risk_variance_usc": risk_variance,
         "risk_info": risk_info,
         "fill_risk_usc": fill_risk,

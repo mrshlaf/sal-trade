@@ -546,7 +546,11 @@ class EngineAndReplayV500Tests(unittest.TestCase):
     def test_scan_markets_retries_ai_timeout_once_and_reports_entry_outcome(self):
         cfg = _quant_cfg()
         df = _make_trending_long_bars()
-        approved = {"approve": True, "confidence": 88.0, "quality": "A", "reason": "Trend confirmed"}
+        approved = {
+            "approve": True, "confidence": 88.0, "quality": "A",
+            "risk_pct": 1.0, "sl_atr_mult": 2.0, "tp_rr": 2.0,
+            "reason": "Trend confirmed",
+        }
         fill = {
             "success": True, "ticket": 99001, "volume": 0.01,
             "price": float(df["close"].iloc[-1]), "sl": 99500.0, "tp": 106000.0,
@@ -1052,7 +1056,7 @@ class LineByLineAuditFixTests(unittest.TestCase):
             r2 = ai_filter.evaluate_ai_filter(ctx, cfg, requester=fake_req)
             r3 = ai_filter.evaluate_ai_filter({**ctx, "htf_bias": "BEARISH"}, cfg, requester=fake_req)
             self.assertTrue(r1["approved"])
-            self.assertEqual(r1["risk_pct"], 1.2)  # Quality B capped at default_risk_pct
+            self.assertEqual(r1["risk_pct"], 1.0)  # Quality B capped at grade_b_max_risk_pct (1.0%)
             self.assertTrue(r2["approved"])
             self.assertTrue(r2.get("cache_hit"))
             self.assertEqual(r2["mode"], "live_cached")

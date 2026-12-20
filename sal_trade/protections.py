@@ -45,27 +45,35 @@ def _server_now(symbols: List[str]) -> float:
     return float(newest) if newest else time.time()
 
 
-def closed_position_results(magics: List[int], lookback_days: float, *, server_now: Optional[float] = None) -> List[Dict[str, Any]]:
-    """Fully closed bot positions in the lookback window, oldest first.
+def reset_cache() -> None:
+    """Clears cached protection status (used by tests and explicit refreshes)."""
+    _CACHE.update(ts=0.0, key=None, value=None)
 
-    Each item: symbol, close_time (broker epoch seconds), net (USC incl. costs).
-    Fetches full position history for positions whose exit is in-window but entry
-    predated the window, preventing silent dropping of overnight/swing trades.
-    Never raises; returns [] when history is unavailable.
-    """
+
+def closed_position_results_with_status(
+    magics: List[int],
+    lookback_days: float,
+    *,
+    server_now: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Reads closed bot positions while explicitly distinguishing empty vs failed/partial history."""
+    observed_at = time.time()
     if mt5 is None:
-        return []
+        return {"status": "failed", "results": [], "error": "MT5 module unavailable", "observed_at": observed_at}
     try:
         now = datetime.now(timezone.utc)
         deals = mt5.history_deals_get(now - timedelta(days=lookback_days + 1), now + timedelta(days=1))
+        if deals is None:
+            return {"status": "failed", "results": [], "error": "MT5 history_deals_get returned None", "observed_at": observed_at}
         if not deals:
-            return []
+            return {"status": "empty_verified", "results": [], "error": None, "observed_at": observed_at}
         grouped: Dict[int, list] = {}
         for deal in deals:
             if deal.type in (mt5.DEAL_TYPE_BUY, mt5.DEAL_TYPE_SELL) and deal.position_id:
                 grouped.setdefault(deal.position_id, []).append(deal)
         cutoff = (server_now if server_now is not None else now.timestamp()) - lookback_days * 86400.0
         results = []
+        partial = False
         for pos_id, position_deals in grouped.items():
             exits = [d for d in position_deals if d.entry in (mt5.DEAL_ENTRY_OUT, mt5.DEAL_ENTRY_OUT_BY)]
             if not exits:
@@ -73,7 +81,10 @@ def closed_position_results(magics: List[int], lookback_days: float, *, server_n
             entries = [d for d in position_deals if d.entry == mt5.DEAL_ENTRY_IN]
             if not entries:
                 # Overnight/swing trade opened prior to lookback window: fetch full position deals.
-                full = mt5.history_deals_get(position=pos_id) or ()
+                full = mt5.history_deals_get(position=pos_id)
+                if full is None:
+                    partial = True
+                    continue
                 if full:
                     position_deals = list(full)
                     entries = [d for d in position_deals if d.entry == mt5.DEAL_ENTRY_IN]
@@ -88,11 +99,38 @@ def closed_position_results(magics: List[int], lookback_days: float, *, server_n
                 continue
             net = sum(deal_net(d) for d in position_deals)
             if not math.isfinite(net):
+                partial = True
                 continue
             results.append({"symbol": last.symbol, "close_time": close_time, "net": net})
-        return sorted(results, key=lambda r: r["close_time"])
-    except Exception:
-        return []
+        results.sort(key=lambda r: r["close_time"])
+        if partial:
+            return {
+                "status": "partial",
+                "results": results,
+                "error": "Sebagian riwayat posisi lintas hari tidak lengkap",
+                "observed_at": observed_at,
+            }
+        return {
+            "status": "ok" if results else "empty_verified",
+            "results": results,
+            "error": None,
+            "observed_at": observed_at,
+        }
+    except Exception as error:
+        return {
+            "status": "failed",
+            "results": [],
+            "error": f"{type(error).__name__}: {error}",
+            "observed_at": observed_at,
+        }
+
+
+def closed_position_results(magics: List[int], lookback_days: float, *, server_now: Optional[float] = None) -> List[Dict[str, Any]]:
+    """Fully closed bot positions in the lookback window, oldest first.
+
+    Backward-compatible list wrapper around closed_position_results_with_status().
+    """
+    return closed_position_results_with_status(magics, lookback_days, server_now=server_now)["results"]
 
 
 def _parse_since(raw: Any) -> Optional[float]:
@@ -166,20 +204,82 @@ def evaluate(results: List[Dict[str, Any]], config: dict, now: float) -> Dict[st
 
 
 def protection_status(config: dict, magics: List[int], symbols: Optional[List[str]] = None) -> Dict[str, Any]:
-    """Cached (60s) live protection status for the engine. Never raises."""
+    """Cached (60s) live protection status for the engine. Never raises.
+
+    Distinguishes verified empty history from failed/partial/stale broker reads.
+    When protections are enabled and history is unreliable, blocks new entries
+    without touching existing open positions.
+    """
     cfg = (config or {}).get("protections") or {}
     enabled = any(((cfg.get(k) or {}).get("enabled")) for k in ("stoploss_guard", "symbol_performance"))
-    if not enabled or mt5 is None:
-        return {"global_pause": None, "global_until": None, "paused_symbols": {}}
+    if not enabled:
+        return {
+            "global_pause": None,
+            "global_until": None,
+            "paused_symbols": {},
+            "history_status": "disabled",
+            "history_error": None,
+            "data_reliable": True,
+            "history_unavailable": False,
+            "cached": False,
+        }
+    if mt5 is None:
+        return {
+            "global_pause": "Riwayat MT5 untuk proteksi tidak tersedia (failed); entry baru ditahan",
+            "global_until": None,
+            "paused_symbols": {},
+            "history_status": "failed",
+            "history_error": "MT5 module unavailable",
+            "data_reliable": False,
+            "history_unavailable": True,
+            "cached": False,
+        }
     sym_list = sorted(set(symbols or []))
     key = repr((sorted(magics), cfg, sym_list))
-    if _CACHE["key"] == key and time.time() - _CACHE["ts"] < CACHE_SECONDS and _CACHE["value"] is not None:
-        return _CACHE["value"]
+    now_wall = time.time()
+    cache_age = now_wall - _CACHE["ts"]
+    if _CACHE["key"] == key and cache_age < CACHE_SECONDS and _CACHE["value"] is not None:
+        cached = dict(_CACHE["value"])
+        cached["cached"] = True
+        return cached
     perf_days = float((cfg.get("symbol_performance") or {}).get("lookback_days", 14))
     guard_cfg = cfg.get("stoploss_guard") or {}
     guard_days = (float(guard_cfg.get("window_minutes", 60)) + float(guard_cfg.get("pause_minutes", 30))) / 1440.0
     now_srv = _server_now(sym_list)
-    results = closed_position_results(magics, max(perf_days, guard_days, 1.0), server_now=now_srv)
-    value = evaluate(results, config, now_srv)
-    _CACHE.update(ts=time.time(), key=key, value=value)
-    return value
+    fetch = closed_position_results_with_status(magics, max(perf_days, guard_days, 1.0), server_now=now_srv)
+    status_name = fetch["status"]
+    if status_name in ("ok", "empty_verified"):
+        value = evaluate(fetch["results"], config, now_srv)
+        value.update(
+            history_status=status_name,
+            history_error=None,
+            data_reliable=True,
+            history_unavailable=False,
+            cached=False,
+        )
+        _CACHE.update(ts=now_wall, key=key, value=value)
+        return dict(value)
+
+    # Refresh failed or returned partial history. Do not treat stale cache as healthy.
+    effective_status = "stale" if (_CACHE["key"] == key and _CACHE["value"] is not None) else status_name
+    base_eval = evaluate(fetch["results"], config, now_srv) if status_name == "partial" else {
+        "global_pause": None, "global_until": None, "paused_symbols": {},
+    }
+    if _CACHE["key"] == key and isinstance(_CACHE["value"], dict):
+        # Preserve any active symbol pauses while refusing new entries globally.
+        merged_symbols = dict(_CACHE["value"].get("paused_symbols") or {})
+        merged_symbols.update(base_eval.get("paused_symbols") or {})
+        base_eval["paused_symbols"] = merged_symbols
+        if not base_eval.get("global_until"):
+            base_eval["global_until"] = _CACHE["value"].get("global_until")
+    reason = fetch.get("error") or effective_status
+    base_eval.update(
+        global_pause=base_eval.get("global_pause")
+        or f"Riwayat MT5 untuk proteksi tidak dapat dipercaya ({effective_status}: {reason}); entry baru ditahan",
+        history_status=effective_status,
+        history_error=reason,
+        data_reliable=False,
+        history_unavailable=True,
+        cached=False,
+    )
+    return base_eval

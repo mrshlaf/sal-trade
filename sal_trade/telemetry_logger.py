@@ -52,7 +52,9 @@ SIGNAL_HEADERS = ["timestamp", "symbol", "direction", "setup_name", "confluence_
                   "ai_confidence", "ai_mode", "ai_model_approved", "ai_confidence_min",
                   "ai_latency_ms", "ai_total_tokens", "ai_cost_milli_idr",
                   "projected_risk_usc", "actual_risk_usc", "risk_variance_usc",
-                  "retcode", "ticket"]
+                  "retcode", "ticket",
+                  "event_kind", "attempt", "data_age_sec", "strategy_version",
+                  "cancel_reason", "is_final"]
 SIGNAL_LOG_MAX_BYTES = 20 * 1024 * 1024
 SNAPSHOT_INTERVAL_MIN = 5
 _CSV_LOCK = threading.RLock()
@@ -322,7 +324,10 @@ def log_signal_decision(setup, decision, reason="", lot=None):
     every 30s on the same closed candle, so an identical (candle, decision, reason)
     for a symbol is written once. Never raises.
     """
-    key = f"{setup.get('time', '')}|{decision}|{str(reason)[:60]}"
+    key = (
+        f"{setup.get('time', '')}|{decision}|{str(reason)[:60]}"
+        f"|{setup.get('attempt', '')}|{setup.get('cancel_reason', '')}"
+    )
     symbol = str(setup.get("symbol", ""))
     try:
         with _CSV_LOCK:

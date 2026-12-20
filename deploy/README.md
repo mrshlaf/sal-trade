@@ -3,6 +3,7 @@
 Lihat [audit entry 18 Desember 2026](audit-entry-2026-12-18.md) untuk hasil pemeriksaan VPS sebelum retest berjalan.
 Lihat [uji perak dan AI retest](audit-commodity-ai-2026-12-18.md) untuk hasil uji awal perak dan AI retest.
 Lihat [audit aktivasi AI baru di live M15 & skrining kandidat](audit-live-m15-ai-2026-12-18.md) untuk rilis produksi aktif M15 + AI baru serta perluasan shadow multi-simbol.
+Lihat [implementasi audit plan 20 Desember 2026 (P0–P3)](audit-p0-p3-implementation-2026-12-20.md) untuk hardening keselamatan P0, penyatuan telemetri/dashboard P1, comparator portofolio shadow P2, dan hook Tier-A P3 (nonaktif di live).
 
 ## Layanan
 

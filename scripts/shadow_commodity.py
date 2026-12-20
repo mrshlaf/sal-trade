@@ -6,7 +6,7 @@ import math
 from sal_trade.cost_estimation import current_swap_reserve
 from sal_trade.cost_settings import OBSERVED_COST_PROFILE
 from sal_trade.engine import effective_exposure_direction, get_symbol_cluster
-from sal_trade.position_sizing import dynamic_risk_cap, equity_risk_cap
+from sal_trade.position_sizing import compute_risk_limits, size_dynamic_volume
 from sal_trade.runtime import MT5DataError
 from sal_trade.trade_costs import estimate_net_outcomes
 
@@ -50,12 +50,21 @@ def minimum_lot_check(feed, config, symbol, setup, now, *, allow_default_costs=F
     dyn = config["dynamic_lot_sizing"]
     try:
         equity = float(account["equity"])
-        cap = min(equity_risk_cap(dyn, equity), dynamic_risk_cap(config, dyn))
         resolved = feed.resolve_symbol(symbol)
         info = mt5.symbol_info(resolved) if resolved else None
         volume = float(info.volume_min)
         if not math.isfinite(volume) or volume <= 0:
             return "RISK_DATA_UNAVAILABLE", {}
+        # Use the exact same limit helper as live risk_guardian/position_sizing.
+        sizing_setup = {"quality": setup.get("quality") or "B", "ai_risk_pct": setup.get("ai_risk_pct")}
+        if sizing_setup["ai_risk_pct"] is None:
+            # Without AI output in shadow, apply strict grade cap / configured risk ceiling.
+            b_cap = dyn.get("grade_b_max_risk_pct") if setup.get("quality") == "B" else dyn.get("risk_pct")
+            sizing_setup["ai_risk_pct"] = float(dyn.get("risk_pct") if b_cap is None else b_cap)
+        limits = compute_risk_limits(config, sizing_setup, equity)
+        if not limits["ok"]:
+            return limits.get("code") or "RISK_DATA_UNAVAILABLE", {"equity_usc": equity, "minimum_lot": volume}
+        cap = limits["hard_cap_usc"]
     except (AttributeError, KeyError, ValueError, TypeError, OverflowError):
         return "RISK_DATA_UNAVAILABLE", {}
     report = {"equity_usc": equity, "risk_cap_usc": cap, "minimum_lot": volume}
@@ -84,6 +93,19 @@ def minimum_lot_check(feed, config, symbol, setup, now, *, allow_default_costs=F
         return "RISK_DATA_UNAVAILABLE", report
     risk, rr = outcome["risk_usc"], outcome["risk_reward_ratio"]
     report.update(minimum_risk_usc=risk, net_rr=rr)
+    # Verify minimum-lot feasibility with the same sizer function as live.
+    if hasattr(info, "volume_step") and hasattr(info, "volume_max"):
+        sized_setup = dict(sizing_setup)
+        sized = size_dynamic_volume(
+            config, sized_setup, equity, info,
+            lambda lots: estimate_net_outcomes(
+                costs, symbol, setup["direction"], lots, setup["entry_price"], setup["stop_price"],
+                setup["target_price"], info, calc_profit,
+            )["risk_usc"],
+        )
+        if sized <= 0:
+            code = (sized_setup.get("lot_sizing") or {}).get("code") or "MIN_LOT_OVER_TARGET"
+            return code, report
     if risk > cap + 1e-9:
         return "MIN_LOT_OVER_TARGET", report
     if rr < float(config.get("min_net_reward_risk", 1.0)):

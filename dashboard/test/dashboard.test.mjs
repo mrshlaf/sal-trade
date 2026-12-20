@@ -5,7 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import handler from '../api/dashboard.js';
 import { createDashboardServer } from '../local.mjs';
-import { parseActivePositions, parseSnapshots, summarize } from '../public/telemetry.js';
+import { parseActivePositions, parseSnapshots, summarize, summarizeDecisions } from '../public/telemetry.js';
 
 const testEnv = {
   DASHBOARD_PASSWORD: 'test-password-only',
@@ -168,4 +168,24 @@ test('parseActivePositions extracts open tickets without matching EXIT and /api/
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('summarizeDecisions keeps final outcomes over feed waits and fixes stale SETUP_READY', () => {
+  const csv = [
+    'timestamp,symbol,decision_id,decision,stage,reason_code,reason',
+    '2026-12-20 01:00:00 UTC,BTCUSDc,id1,CANDLE_EXPIRED,preflight,CANDLE_EXPIRED,data belum tersedia',
+    '2026-12-20 01:00:10 UTC,BTCUSDc,id1,SKIPPED_EXPOSURE,candidate,SETUP_READY,exposure cap',
+    '2026-12-20 01:00:20 UTC,BTCUSDc,id1,CANDLE_EXPIRED,preflight,CANDLE_EXPIRED,data belum tersedia',
+    '2026-12-20 01:01:00 UTC,ETHUSDc,id2,CANDLE_EXPIRED,preflight,CANDLE_EXPIRED,data belum tersedia',
+    '2026-12-20 01:02:00 UTC,USOILc,id3,AI_PENDING,ai,AI_PENDING,menunggu AI',
+    '2026-12-20 01:03:00 UTC,XAUUSDc,,CAPACITY_FULL,preflight,CAPACITY_FULL,penuh',
+  ].join('\n');
+  const summary = summarizeDecisions(csv);
+  assert.equal(summary.recordedIds, 3);
+  assert.equal(summary.finalCount, 1);
+  assert.equal(summary.dataWaitOnly, 1);
+  assert.equal(summary.unresolvedPending, 1);
+  assert.equal(summary.reasons.SKIPPED_EXPOSURE, 1);
+  assert.equal(summary.reasons.SETUP_READY, undefined);
+  assert.equal(summary.runnerEvents, 1);
 });

@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import handler, { isAuthenticatedRequest } from './api/dashboard.js';
+import { summarizeDecisions } from './public/telemetry.js';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.join(root, 'public');
@@ -35,12 +36,21 @@ async function readOptionalJson(filePath) {
 }
 
 export async function buildLiveTelemetryPayload(dataDir = liveDataDir) {
-  const [csvText, riskState, aiBudget, rawConfig] = await Promise.all([
+  const [csvText, decisionsCsv, riskState, aiBudget, rawConfig] = await Promise.all([
     readOptionalText(path.join(dataDir, 'trade_snapshots.csv')),
+    readOptionalText(path.join(dataDir, 'signal_decisions.csv')),
     readOptionalJson(path.join(dataDir, 'risk_state.json')),
     readOptionalJson(path.join(dataDir, 'ai_call_budget.json')),
     readOptionalJson(path.join(dataDir, 'config.json')),
   ]);
+  let decisionSummary = null;
+  if (decisionsCsv) {
+    try {
+      decisionSummary = summarizeDecisions(decisionsCsv);
+    } catch {
+      decisionSummary = null;
+    }
+  }
   const aiOpenai = rawConfig?.ai_filter?.openai || {};
   const qtCfg = rawConfig?.quant_trend || {};
   const configSummary = rawConfig ? {
@@ -48,6 +58,7 @@ export async function buildLiveTelemetryPayload(dataDir = liveDataDir) {
     watchedSymbols: Array.isArray(rawConfig.watched_symbols) ? rawConfig.watched_symbols : [],
     maxOpenTrades: rawConfig.max_open_trades ?? 4,
     maxDailyLossUsc: rawConfig.max_daily_loss_usc ?? 0,
+    dailyTimezone: rawConfig.daily_timezone || 'Asia/Jakarta',
     aiModel: aiOpenai.model || 'deepseek-v4.1-flash',
     aiMaxDailyCostIdr: aiOpenai.max_daily_cost_idr ?? 0,
     aiMaxDailyCalls: aiOpenai.max_daily_calls ?? 0,
@@ -57,10 +68,11 @@ export async function buildLiveTelemetryPayload(dataDir = liveDataDir) {
   } : null;
 
   return {
-    hasLive: Boolean(csvText || riskState || aiBudget),
+    hasLive: Boolean(csvText || riskState || aiBudget || decisionSummary),
     csvText: csvText || '',
     riskState,
     aiBudget,
+    decisionSummary,
     configSummary,
     updatedAt: new Date().toISOString(),
   };

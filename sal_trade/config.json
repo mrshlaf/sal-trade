@@ -8,6 +8,7 @@
   "max_daily_loss_usc": 60.6,
   "daily_profit_lock": {
     "enabled": true,
+    "limit_entry_to_floor_room": false,
     "tiers": [
       {
         "trigger_usc": 60.0,
@@ -91,9 +92,11 @@
     "min_open_minutes": 10,
     "alert_confidence_min": 70.0,
     "notify_when_aligned": false,
-    "auto_move_bep": true,
+    "auto_move_bep": false,
     "min_bep_profit_r": 0.4,
-    "auto_close_on_reversal": false
+    "auto_close_on_reversal": false,
+    "max_daily_calls": 100,
+    "max_daily_cost_idr": 30.0
   },
   "protections": {
     "symbol_performance": {
@@ -139,10 +142,21 @@
   "dynamic_lot_sizing": {
     "enabled": true,
     "risk_pct": 1.5,
+    "grade_a_max_risk_pct": 1.5,
+    "grade_b_max_risk_pct": 1.0,
     "min_risk_usc": 2.0,
     "max_risk_usc": 22.0,
-    "hard_risk_pct_cap": false,
+    "hard_risk_pct_cap": true,
     "risk_tiering_enabled": false
+  },
+  "experiments": {
+    "h1_priority_ordering": false,
+    "audusd_conditional_enabled": false,
+    "gbpjpy_secondary_enabled": false,
+    "track_post_cooldown_freshness": true,
+    "revalidate_late_signals": false,
+    "tier_a_110_enabled": false,
+    "tier_a_110_risk_pct": 1.1
   },
   "fixed_lots": {
     "BTCUSDc": 0.01,

@@ -764,3 +764,549 @@ def replay(candles, spec, config, *, start=None, end=None, monte_carlo_replays=2
                             "Daily loss is observed at candle closes and barrier events; gaps can exceed it",
                             "An open final position remains open and is excluded from closed-trade PnL",
                             "Monte Carlo evaluation is not fitted calibration or proof of future profitability"]}
+
+
+def _h1_aligned_from_frame(h1_frame, direction: str, qt_cfg: dict) -> bool:
+    if h1_frame is None or len(h1_frame) < 55 or direction not in ("BUY", "SELL"):
+        return False
+    fast_p = int(qt_cfg.get("ema_fast", 20))
+    slow_p = int(qt_cfg.get("ema_slow", 50))
+    atr_p = int(qt_cfg.get("atr_period", 14))
+    min_ts = float(qt_cfg.get("min_trend_strength", 0.48))
+    ef = float(strategy.calculate_ema(h1_frame["close"], fast_p).iloc[-1])
+    es = float(strategy.calculate_ema(h1_frame["close"], slow_p).iloc[-1])
+    atr_v = float(strategy.calculate_atr(h1_frame, atr_p).iloc[-1])
+    if not (math.isfinite(ef) and math.isfinite(es) and math.isfinite(atr_v) and atr_v > 0):
+        return False
+    if abs(ef - es) / atr_v < min_ts:
+        return False
+    return (ef > es) if direction == "BUY" else (ef < es)
+
+
+def replay_portfolio(
+    symbol_frames: dict,
+    specs: dict,
+    config: dict,
+    *,
+    start=None,
+    end=None,
+    core_symbols=None,
+    extra_symbols=None,
+    h1_priority: bool = False,
+    audusd_conditional: bool = False,
+    tier_a_110: bool = False,
+    cost_multiplier: float = 1.0,
+    delay_bars: int = 0,
+    ai_decisions: dict = None,
+):
+    """Causal shared-portfolio replay across multiple symbols with live exposure & risk rules.
+
+    Never imports MT5 or sends orders. Supports stress testing (cost_multiplier, delay_bars),
+    H1 priority ranking, conditional AUDUSDc capacity overflow, and P3 A-tier 1.10% sizing.
+    """
+    import copy
+    from sal_trade.engine import effective_exposure_direction, get_symbol_cluster
+    from sal_trade.position_sizing import size_dynamic_volume
+    from sal_trade.protections import evaluate as evaluate_protections
+
+    if not symbol_frames:
+        raise ValueError("replay_portfolio requires at least one symbol dataframe")
+    if cost_multiplier <= 0 or not math.isfinite(cost_multiplier):
+        raise ValueError("cost_multiplier must be positive and finite")
+    if not isinstance(delay_bars, int) or delay_bars < 0:
+        raise ValueError("delay_bars must be a non-negative integer")
+
+    cfg = copy.deepcopy(config)
+    if tier_a_110:
+        exp = cfg.setdefault("experiments", {})
+        exp["tier_a_110_enabled"] = True
+        exp.setdefault("tier_a_110_risk_pct", 1.10)
+    qt_cfg = cfg.get("quant_trend") or {}
+    core_list = list(core_symbols if core_symbols is not None else (cfg.get("watched_symbols") or list(symbol_frames)))
+    core_set = set(core_list)
+    extra_list = list(extra_symbols or [])
+    extra_set = set(extra_list)
+    ordered_symbols = [s for s in core_list + extra_list if s in symbol_frames and s in specs]
+    if not ordered_symbols:
+        raise ValueError("No matching symbol frames and specs provided")
+
+    validated = {}
+    complete_tfs = {}
+    tf_close_ns = {}
+    bar_index = {}
+    all_times = set()
+    base_minutes = None
+    costs_by_sym = {}
+
+    for sym in ordered_symbols:
+        spec = specs[sym]
+        spec.validate()
+        if base_minutes is None:
+            base_minutes = spec.base_minutes
+        elif spec.base_minutes != base_minutes:
+            raise ValueError("All symbols in replay_portfolio must share the same base_minutes")
+        df = validate_candles(symbol_frames[sym], spec.base_minutes)
+        c_tfs = closed_timeframes(df, df["date"].iloc[-1] + pd.Timedelta(minutes=spec.base_minutes),
+                                  spec.base_minutes, max_history=None)
+        validated[sym] = df
+        complete_tfs[sym] = c_tfs
+        tf_close_ns[sym] = {
+            tf: (frame["date"] + pd.Timedelta(minutes=TF_MINUTES[tf])).to_numpy(dtype="datetime64[ns]")
+            for tf, frame in c_tfs.items()
+        }
+        bar_index[sym] = {ts: idx for idx, ts in enumerate(df["date"])}
+        all_times.update(df["date"].tolist())
+        sym_costs = estimate_trade_costs(cfg, sym, spec.volume)
+        costs_by_sym[sym] = sym_costs
+
+    timeline = sorted(all_times)
+    t_start = pd.Timestamp(start) if start is not None else timeline[0]
+    t_end = pd.Timestamp(end) if end is not None else timeline[-1] + pd.Timedelta(minutes=base_minutes)
+    if t_start.tzinfo is None or t_end.tzinfo is None or t_end <= t_start:
+        raise ValueError("replay_portfolio start/end require timezone-aware ordered boundaries")
+    timeline = [t for t in timeline if t_start <= t and t + pd.Timedelta(minutes=base_minutes) <= t_end]
+
+    tz_name = cfg.get("daily_timezone", "Asia/Jakarta")
+    base_limit = float(cfg.get("max_daily_loss_usc", 60.6))
+    max_open = int(cfg.get("max_open_trades", 4))
+    max_same_dir = int(cfg.get("max_same_direction_positions", 2))
+    max_per_cluster = int(cfg.get("max_positions_per_cluster", 1))
+    symbol_cd = pd.Timedelta(seconds=float(cfg.get("symbol_cooldown_sec", 600) or 0))
+    cluster_cd = pd.Timedelta(seconds=float(cfg.get("cluster_cooldown_sec", 180) or 0))
+    loss_cd = pd.Timedelta(seconds=float(cfg.get("loss_cooldown_sec", 900) or 0))
+    lock_cfg = cfg.get("daily_profit_lock") or {}
+    lock_tiers = sorted(
+        [(float(t["trigger_usc"]), float(t["lock_floor_usc"]))
+         for t in (lock_cfg.get("tiers") or [])
+         if isinstance(t, dict) and "trigger_usc" in t and "lock_floor_usc" in t],
+        key=lambda p: p[0],
+    ) if lock_cfg.get("enabled", False) else []
+    min_price_rr = float(cfg.get("min_price_reward_risk", float(cfg.get("min_reward_risk", 1.25)) * 0.90))
+    min_net_rr = float(cfg.get("min_net_reward_risk", 1.0))
+    partial_cfg = cfg.get("partial_take_profit") or {}
+    partial_enabled = bool(partial_cfg.get("enabled", True))
+    partial_trigger_r = float(partial_cfg.get("trigger_r", 1.0))
+    partial_ratio = float(partial_cfg.get("ratio", 0.5))
+    partial_move_bep = bool(partial_cfg.get("move_sl_to_bep", True))
+    trail_cfg = cfg.get("trailing_stop") or {}
+    trail_enabled = bool(trail_cfg.get("enabled", True))
+    trail_act_r = float(trail_cfg.get("activation_r", 0.8))
+    trail_dist_r = float(trail_cfg.get("trail_distance_r", 0.45))
+    ai_map = ai_decisions if isinstance(ai_decisions, dict) else {}
+
+    sim_equity = float(cfg.get("budget", 846.65) or 846.65)
+    positions = {}          # sym -> pos dict
+    pending_delayed = {}    # sym -> (execute_at_ts, candidate dict)
+    trades = []
+    prot_results = []
+    last_signal_candle = {}
+    last_sym_entry = {}
+    last_cluster_entry = {}
+    last_loss_close = {}
+    rejected = {}
+    current_day = None
+    daily_realized = 0.0
+    daily_peak = 0.0
+    profit_floor = None
+    halted = False
+    halt_type = None
+    daily_loss_escalations = 0
+    risk_breaches = 0
+    duplicate_orders = 0
+    active_hour_set = set()
+    active_sym_hour_set = set()
+    mtm_peak = 0.0
+    mtm_max_dd = 0.0
+    cum_realized = 0.0
+
+    def reject(code):
+        rejected[code] = rejected.get(code, 0) + 1
+
+    def bar_spread(row, spec):
+        raw = float(row["spread"]) if "spread" in row.index and pd.notna(row["spread"]) else spec.spread_price
+        return max(0.0, raw) * cost_multiplier
+
+    def pos_pnl_at(pos, price):
+        spec = specs[pos["symbol"]]
+        return (_profit(spec, pos["direction"], pos["entry"], price, volume=pos["volume"]) * pos["remaining"]
+                + pos["partial_gross"])
+
+    def close_pos(sym, price, reason, when):
+        nonlocal daily_realized, cum_realized, sim_equity
+        pos = positions.pop(sym)
+        gross = pos_pnl_at(pos, price)
+        net = gross - pos["fixed_cost"]
+        sign = 1 if pos["direction"] == "BUY" else -1
+        exit_r = sign * (price - pos["entry"]) / pos["initial_risk"] if pos["initial_risk"] > 0 else 0.0
+        pos["mfe_r"] = max(pos["mfe_r"], exit_r)
+        pos["mae_r"] = min(pos["mae_r"], exit_r)
+        trades.append({
+            "symbol": sym,
+            "direction": pos["direction"],
+            "entry_time": pos["entry_time"].isoformat(),
+            "exit_time": when.isoformat(),
+            "entry": pos["entry"],
+            "exit": price,
+            "volume": pos["volume"],
+            "initial_sl": pos["initial_sl"],
+            "final_sl": pos["sl"],
+            "tp": pos["tp"],
+            "gross_pnl_usc": round(gross, 4),
+            "cost_reserve_charged_usc": round(pos["fixed_cost"], 4),
+            "net_pnl_usc": round(net, 4),
+            "net_r": round(net / pos["initial_net_risk"], 4) if pos["initial_net_risk"] > 0 else 0.0,
+            "exit_reason": reason,
+            "partial_tp_hit": pos["remaining"] < 1.0,
+            "mfe_r": round(pos["mfe_r"], 4),
+            "mae_r": round(pos["mae_r"], 4),
+            "quality": pos.get("quality", ""),
+            "ai_status": pos.get("ai_status", "AI_UNOBSERVED"),
+            "weekday": pos["entry_time"].weekday() < 5,
+            "hour_utc": pos["entry_time"].hour,
+            "extra_symbol": sym in extra_set,
+        })
+        daily_realized += net
+        cum_realized += net
+        sim_equity += net
+        prot_results.append({"symbol": sym, "close_time": when.timestamp(), "net": net})
+        if net < 0:
+            last_loss_close[sym] = when
+
+    def try_enter(cand, opened, row):
+        nonlocal risk_breaches, duplicate_orders
+        sym = cand["symbol"]
+        if sym in positions:
+            duplicate_orders += 1
+            reject("duplicate_symbol")
+            return False
+        if len(positions) >= max_open:
+            reject("capacity_full")
+            return False
+        if audusd_conditional and sym == "AUDUSDc" and sym in extra_set:
+            if len(positions) > 1 or any(s in extra_set for s in positions) or not cand.get("h1_aligned_strong"):
+                reject("audusd_condition")
+                return False
+        cl = get_symbol_cluster(sym)
+        if max_per_cluster > 0 and sum(get_symbol_cluster(s) == cl for s in positions) >= max_per_cluster:
+            reject("cluster_full")
+            return False
+        side = cand["direction"]
+        eff_dir = effective_exposure_direction(sym, side)
+        if max_same_dir > 0 and sum(effective_exposure_direction(s, p["direction"]) == eff_dir for s, p in positions.items()) >= max_same_dir:
+            reject("exposure_full")
+            return False
+        if sym in last_sym_entry and opened - last_sym_entry[sym] < symbol_cd:
+            reject("symbol_cooldown")
+            return False
+        cl_key = f"{cl}_{eff_dir}"
+        if cl_key in last_cluster_entry and opened - last_cluster_entry[cl_key] < cluster_cd:
+            reject("cluster_cooldown")
+            return False
+        if sym in last_loss_close and opened - last_loss_close[sym] < loss_cd:
+            reject("loss_cooldown")
+            return False
+
+        setup = cand["setup"]
+        spec = specs[sym]
+        spread = bar_spread(row, spec)
+        sign = 1 if side == "BUY" else -1
+        entry = float(row["open"]) + (spread if side == "BUY" else 0.0)
+        sig_price = float(setup["entry_price"])
+        stop_dist = sign * (sig_price - setup["stop_price"])
+        target_dist = sign * (setup["target_price"] - sig_price)
+        if stop_dist <= 0 or target_dist <= 0:
+            reject("invalid_stops")
+            return False
+        drift_max = float(cfg.get("max_entry_drift_r", 0.35))
+        if drift_max > 0 and abs(entry - sig_price) / stop_dist > drift_max:
+            reject("price_drift")
+            return False
+        if cfg.get("reanchor_stops_on_fill", True):
+            sl_raw = entry - sign * stop_dist
+            tp_raw = entry + sign * target_dist
+        else:
+            sl_raw, tp_raw = setup["stop_price"], setup["target_price"]
+        sl = _grid(sl_raw, spec, upward=side == "BUY")
+        tp = _grid(tp_raw, spec, upward=side == "SELL")
+        if not (sl < entry < tp if side == "BUY" else tp < entry < sl):
+            reject("quote_crossed_stops")
+            return False
+
+        sc = costs_by_sym[sym]
+        slip = sc["slippage_points"] * spec.point * cost_multiplier
+        fixed_per_lot = sc["total_fixed_usc"] / spec.volume if spec.volume > 0 else 0.0
+        reserved = sum(max(0.0, pos["initial_net_risk"]) for pos in positions.values())
+        avail = max(0.0, base_limit + daily_realized - reserved)
+
+        sizing_setup = dict(setup)
+        ai_rec = cand.get("ai_decision")
+        if ai_rec is not None:
+            sizing_setup["quality"] = ai_rec.get("quality", "B")
+            sizing_setup["ai_risk_pct"] = ai_rec.get("risk_pct")
+        elif sizing_setup.get("ai_risk_pct") is None:
+            sizing_setup["quality"] = sizing_setup.get("quality") or "B"
+            sizing_setup["ai_risk_pct"] = min(float((cfg.get("dynamic_lot_sizing") or {}).get("grade_b_max_risk_pct", 1.0)),
+                                              float((cfg.get("dynamic_lot_sizing") or {}).get("risk_pct", 1.5)))
+
+        def net_loss(vol):
+            return -_profit(spec, side, entry, sl - sign * slip, volume=vol) + fixed_per_lot * vol
+
+        vol = size_dynamic_volume(cfg, sizing_setup, sim_equity, spec, net_loss, available_budget_usc=avail)
+        if vol <= 0:
+            code = (sizing_setup.get("lot_sizing") or {}).get("code") or "sizing_rejected"
+            reject(code.lower())
+            return False
+        pos_fixed = fixed_per_lot * vol
+        stop_loss = -_profit(spec, side, entry, sl - sign * slip, volume=vol) + pos_fixed
+        reward = _profit(spec, side, entry, tp - sign * slip, volume=vol) - pos_fixed
+        if abs(tp - entry) / abs(entry - sl) + 1e-9 < min_price_rr:
+            reject("price_rr")
+            return False
+        if stop_loss <= 0 or reward / stop_loss + 1e-9 < min_net_rr:
+            reject("net_rr")
+            return False
+        cap = (sizing_setup.get("lot_sizing") or {}).get("hard_cap_usc")
+        if cap is not None and stop_loss > float(cap) + 1e-9:
+            risk_breaches += 1
+            reject("risk_breach")
+            return False
+        p_frac = _partial_close_fraction(spec, partial_ratio, volume=vol) if partial_enabled else 0.0
+        positions[sym] = {
+            "symbol": sym, "direction": side, "entry": entry, "entry_time": opened,
+            "volume": vol, "unit": vol * spec.money_per_price_unit_per_lot,
+            "fixed_cost": pos_fixed, "partial_fraction": p_frac,
+            "sl": sl, "initial_sl": sl, "tp": tp, "best": entry,
+            "initial_risk": abs(entry - sl), "initial_net_risk": stop_loss,
+            "slippage_price": slip, "remaining": 1.0, "partial_gross": 0.0,
+            "tp1_done": not partial_enabled, "mfe_r": 0.0, "mae_r": 0.0,
+            "quality": sizing_setup.get("quality", ""),
+            "ai_status": "AI_OBSERVED" if ai_rec is not None else "AI_UNOBSERVED",
+        }
+        last_sym_entry[sym] = opened
+        last_cluster_entry[cl_key] = opened
+        return True
+
+    for opened in timeline:
+        closed = opened + pd.Timedelta(minutes=base_minutes)
+        day = opened.tz_convert(tz_name).date()
+        if day != current_day:
+            current_day = day
+            daily_realized = 0.0
+            daily_peak = 0.0
+            profit_floor = None
+            halted = False
+            halt_type = None
+            pending_delayed.clear()
+
+        hour_bucket = opened.floor("1h")
+        any_core_active = False
+        rows_now = {}
+        for sym in ordered_symbols:
+            idx = bar_index[sym].get(opened)
+            if idx is None:
+                continue
+            row = validated[sym].iloc[idx]
+            rows_now[sym] = row
+            active_sym_hour_set.add((sym, hour_bucket))
+            if sym in core_set:
+                any_core_active = True
+        if any_core_active:
+            active_hour_set.add(hour_bucket)
+
+        # 1. Manage barrier exits on open positions.
+        for sym in list(positions.keys()):
+            row = rows_now.get(sym)
+            if row is None:
+                continue
+            pos = positions[sym]
+            spec = specs[sym]
+            spread = bar_spread(row, spec)
+            side = pos["direction"]
+            sign = 1 if side == "BUY" else -1
+            hi = float(row["high"]) + (spread if side == "SELL" else 0.0)
+            lo = float(row["low"]) + (spread if side == "SELL" else 0.0)
+            fav = (hi - pos["entry"]) if sign > 0 else (pos["entry"] - lo)
+            adv = (lo - pos["entry"]) if sign > 0 else (pos["entry"] - hi)
+            if pos["initial_risk"] > 0:
+                pos["mfe_r"] = max(pos["mfe_r"], fav / pos["initial_risk"])
+                pos["mae_r"] = min(pos["mae_r"], adv / pos["initial_risk"])
+            tmp_spec = ReplaySpec(**{**asdict(spec), "spread_price": spread})
+            hit = barrier_exit(pos, row, tmp_spec)
+            if hit:
+                close_pos(sym, hit[0], hit[1], opened if "GAP" in hit[1] else closed)
+
+        # 2. Execute delayed entries due at this bar.
+        for sym in list(pending_delayed.keys()):
+            due_ts, cand = pending_delayed[sym]
+            if opened < due_ts:
+                continue
+            pending_delayed.pop(sym, None)
+            row = rows_now.get(sym)
+            if row is not None and not halted:
+                try_enter(cand, opened, row)
+
+        # 3. Collect and rank new closed-M15 candidates.
+        if not halted and len(positions) < max_open:
+            prot = evaluate_protections(prot_results, cfg, opened.timestamp()) if prot_results else {}
+            if not prot.get("global_pause"):
+                cutoff = np.datetime64(opened.tz_convert("UTC").tz_localize(None), "ns")
+                candidates = []
+                for order_idx, sym in enumerate(ordered_symbols):
+                    if sym in positions or sym in pending_delayed or sym not in rows_now:
+                        continue
+                    if sym in (prot.get("paused_symbols") or {}):
+                        continue
+                    m15_closes = tf_close_ns[sym].get("15m")
+                    if m15_closes is None or len(m15_closes) == 0:
+                        continue
+                    sig_end = int(np.searchsorted(m15_closes, cutoff, side="right"))
+                    if not sig_end:
+                        continue
+                    bar_close = m15_closes[sig_end - 1]
+                    if bar_close + np.timedelta64(15, "m") <= cutoff or last_signal_candle.get(sym) == bar_close:
+                        continue
+                    last_signal_candle[sym] = bar_close
+                    history = complete_tfs[sym]["15m"].iloc[max(0, sig_end - 250):sig_end]
+                    if len(history) < 55:
+                        continue
+                    h1_frame = None
+                    if "1h" in complete_tfs[sym]:
+                        h1_end = int(np.searchsorted(tf_close_ns[sym]["1h"], cutoff, side="right"))
+                        h1_frame = complete_tfs[sym]["1h"].iloc[max(0, h1_end - 220):h1_end]
+                    matrix = {"1h": h1_frame} if h1_frame is not None else {}
+                    spec = specs[sym]
+                    spread = bar_spread(rows_now[sym], spec)
+                    setup = strategy.evaluate_quant_trend_setup(
+                        sym, history, spread_price=spread, digits=spec.digits,
+                        multi_tf_dfs=matrix, config=cfg, query_broker=False, run_ai_filter=False, as_of=opened,
+                    )
+                    if not setup.get("has_setup"):
+                        continue
+                    candle_iso = str(history["date"].iloc[-1])
+                    ai_dec = ai_map.get((sym, candle_iso))
+                    if ai_dec is not None and not ai_dec.get("approved", False):
+                        reject("ai_rejected")
+                        continue
+                    h1_ok = _h1_aligned_from_frame(h1_frame, setup["direction"], qt_cfg)
+                    candidates.append({
+                        "symbol": sym,
+                        "order_idx": order_idx,
+                        "is_extra": 0 if sym in core_set else 1,
+                        "direction": setup["direction"],
+                        "setup": setup,
+                        "h1_aligned_strong": h1_ok,
+                        "trend_strength": float(setup.get("trend_strength") or 0.0),
+                        "ai_decision": ai_dec,
+                    })
+                if h1_priority:
+                    candidates.sort(key=lambda c: (c["is_extra"], 0 if c["h1_aligned_strong"] else 1, -c["trend_strength"], c["order_idx"]))
+                for cand in candidates:
+                    if delay_bars > 0:
+                        pending_delayed[cand["symbol"]] = (opened + pd.Timedelta(minutes=delay_bars * base_minutes), cand)
+                    else:
+                        try_enter(cand, opened, rows_now[cand["symbol"]])
+
+        # 4. Update floating MTM, profit-lock, daily-loss escalation, TP1 & trailing.
+        floating = 0.0
+        for sym in list(positions.keys()):
+            row = rows_now.get(sym)
+            if row is None:
+                continue
+            pos = positions[sym]
+            spec = specs[sym]
+            spread = bar_spread(row, spec)
+            side = pos["direction"]
+            sign = 1 if side == "BUY" else -1
+            price = float(row["close"]) + (spread if side == "SELL" else 0.0)
+            floating += pos_pnl_at(pos, price) - pos["fixed_cost"]
+            close_r = sign * (price - pos["entry"]) / pos["initial_risk"] if pos["initial_risk"] > 0 else 0.0
+            pos["mfe_r"] = max(pos["mfe_r"], close_r)
+            pos["mae_r"] = min(pos["mae_r"], close_r)
+            pos["best"] = max(pos["best"], price) if sign > 0 else min(pos["best"], price)
+            if partial_enabled and not pos["tp1_done"] and close_r >= partial_trigger_r:
+                pos["tp1_done"] = True
+                if pos["partial_fraction"] > 0:
+                    exit_px = price - sign * pos["slippage_price"]
+                    pos["partial_gross"] += _profit(spec, side, pos["entry"], exit_px, volume=pos["volume"]) * pos["partial_fraction"]
+                    pos["remaining"] -= pos["partial_fraction"]
+                if partial_move_bep:
+                    bep = _grid(pos["entry"] + sign * (pos["fixed_cost"] / pos["unit"] + pos["slippage_price"]),
+                                spec, upward=sign > 0)
+                    if sign * (bep - pos["sl"]) > 0 and sign * (price - bep) >= spec.tick_size:
+                        pos["sl"] = bep
+            if trail_enabled and pos["initial_risk"] > 0:
+                proposed = strategy.calculate_trailing_stop_level(
+                    side, pos["entry"], pos["best"], pos["sl"], pos["initial_risk"],
+                    activation_r=trail_act_r, trail_dist_r=trail_dist_r, digits=spec.digits, current_price=price,
+                )
+                if proposed is not None:
+                    proposed = _grid(proposed, spec, upward=sign > 0)
+                    if sign * (proposed - pos["sl"]) > 0 and sign * (price - proposed) >= spec.tick_size:
+                        pos["sl"] = proposed
+
+        mtm_equity = cum_realized + floating
+        mtm_peak = max(mtm_peak, mtm_equity)
+        mtm_max_dd = max(mtm_max_dd, mtm_peak - mtm_equity)
+
+        day_pnl = daily_realized + floating
+        daily_peak = max(daily_peak, day_pnl, 0.0)
+        for trig, fl in lock_tiers:
+            if daily_peak >= trig:
+                profit_floor = fl if profit_floor is None else max(profit_floor, fl)
+        if profit_floor is not None and day_pnl <= profit_floor and not halted:
+            halted = True
+            halt_type = "daily_profit_lock"
+        # P0.1: Daily loss ALWAYS overrides daily_profit_lock and liquidates open positions.
+        if day_pnl <= -base_limit:
+            if halt_type == "daily_profit_lock":
+                daily_loss_escalations += 1
+            halted = True
+            halt_type = "daily_loss"
+            for sym in list(positions.keys()):
+                row = rows_now.get(sym)
+                if row is not None:
+                    spec = specs[sym]
+                    spread = bar_spread(row, spec)
+                    sign = 1 if positions[sym]["direction"] == "BUY" else -1
+                    price = float(row["close"]) + (spread if sign < 0 else 0.0)
+                    close_pos(sym, price - sign * positions[sym]["slippage_price"], "DAILY_LOSS_ESCALATED", closed)
+
+    # Summary metrics
+    total_net = sum(t["net_pnl_usc"] for t in trades)
+    gross_win = sum(t["net_pnl_usc"] for t in trades if t["net_pnl_usc"] > 0)
+    gross_loss = -sum(t["net_pnl_usc"] for t in trades if t["net_pnl_usc"] < 0)
+    eq = pk = close_dd = 0.0
+    for t in sorted(trades, key=lambda x: (x["exit_time"], x["symbol"])):
+        eq += t["net_pnl_usc"]
+        pk = max(pk, eq)
+        close_dd = max(close_dd, pk - eq)
+    active_hours = len(active_hour_set)
+    sym_hours = len(active_sym_hour_set)
+    return {
+        "model": "multi_symbol_portfolio_replay_v1",
+        "summary": {
+            "closed_trades": len(trades),
+            "open_at_end": len(positions),
+            "net_pnl_usc": round(total_net, 4),
+            "win_rate_pct": round(100.0 * sum(t["net_pnl_usc"] > 0 for t in trades) / len(trades), 2) if trades else None,
+            "profit_factor": round(gross_win / gross_loss, 4) if gross_loss > 0 else None,
+            "mean_net_r": round(sum(t["net_r"] for t in trades) / len(trades), 4) if trades else None,
+            "closed_trade_max_drawdown_usc": round(close_dd, 4),
+            "mtm_max_drawdown_usc": round(mtm_max_dd, 4),
+            "active_portfolio_hours": active_hours,
+            "active_symbol_hours": sym_hours,
+            "fills_per_100_active_hours": round(100.0 * len(trades) / active_hours, 2) if active_hours else 0.0,
+            "fills_per_100_symbol_hours": round(100.0 * len(trades) / sym_hours, 2) if sym_hours else 0.0,
+            "weekday_trades": sum(1 for t in trades if t["weekday"]),
+            "weekend_trades": sum(1 for t in trades if not t["weekday"]),
+            "extra_symbol_trades": sum(1 for t in trades if t["extra_symbol"]),
+            "daily_loss_escalations": daily_loss_escalations,
+            "risk_breaches": risk_breaches,
+            "duplicate_orders": duplicate_orders,
+            "ai_unobserved_trades": sum(1 for t in trades if t["ai_status"] == "AI_UNOBSERVED"),
+            "cost_multiplier": cost_multiplier,
+            "delay_bars": delay_bars,
+            "rejected": rejected,
+        },
+        "trades": trades,
+    }

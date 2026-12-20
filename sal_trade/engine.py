@@ -24,7 +24,7 @@ from sal_trade.strategy import (
     calculate_chandelier_trailing_stop, calculate_atr
 )
 from sal_trade.ft_strategy import get_strategy_adapter
-from sal_trade.risk_guardian import sync_risk_status, get_symbol_lot, load_risk_state
+from sal_trade.risk_guardian import sync_risk_status, get_symbol_lot, load_risk_state, halt_new_entries
 from sal_trade.broker import (
     execute_order, modify_position_bep, modify_position_sl, reconcile_pending_entries,
     close_position_by_ticket, partial_close_position, emergency_lockdown
@@ -93,7 +93,11 @@ def capture_signal(symbol, df, multi_tf, quote, cfg, setup, decision, reason="",
             return
         df_ind = populate_indicators(df)
         last, prev = df_ind.iloc[-1], df_ind.iloc[-2]
-        direction, setup_name = setup.get("direction"), setup.get("setup_name")
+        is_quant = (cfg or {}).get("strategy_mode") == "quant_trend"
+        direction = setup.get("direction") or (setup.get("direction_candidate") if is_quant else None)
+        setup_name = setup.get("setup_name") or (
+            ("retest_m5" if setup.get("trigger_time") else "quant_trend_m15") if is_quant and direction else None
+        )
         if not direction or not setup_name:
             if (cfg or {}).get("strategy_mode") in ("swing_donchian", "quant_trend"):
                 return
@@ -116,10 +120,43 @@ def capture_signal(symbol, df, multi_tf, quote, cfg, setup, decision, reason="",
         candle_time = df["date"].iloc[-1]
         if setup.get("trigger_time"):
             candle_time, bar_minutes = setup["trigger_time"], 5
+        ai = setup.get("ai_filter") or {}
+        usage = ai.get("usage") if isinstance(ai.get("usage"), dict) else {}
+        qt_cfg = (cfg or {}).get("quant_trend") or {}
+        cost_idr = ""
+        if usage.get("cost_idr") is not None:
+            cost_idr = usage.get("cost_idr")
+        elif usage.get("cost_milli_idr") is not None:
+            try:
+                cost_idr = round(float(usage["cost_milli_idr"]) / 1000.0, 6)
+            except (TypeError, ValueError):
+                cost_idr = ""
+        enriched_ctx = dict(context or {}, market_session=get_market_session())
+        enriched_ctx.update({
+            "decision_id": setup.get("decision_id") or enriched_ctx.get("decision_id", ""),
+            "ai_status": ai.get("status", ""),
+            "ai_model": ai.get("model", "") or (((cfg or {}).get("ai_filter") or {}).get("openai") or {}).get("model", ""),
+            "ai_prompt_version": ai.get("prompt_version", ""),
+            "ai_confidence": ai.get("confidence_raw", ai.get("confidence", "")),
+            "ai_quality": ai.get("quality", ""),
+            "ai_reason": str(ai.get("reason") or "")[:160],
+            "ai_total_tokens": usage.get("total_tokens", ""),
+            "ai_cost_idr": cost_idr,
+            "ai_risk_pct": ai.get("risk_pct", ""),
+            "pre_ai_sl_atr": qt_cfg.get("sl_atr_mult", "") if is_quant else "",
+            "pre_ai_tp_rr": qt_cfg.get("tp_rr", "") if is_quant else "",
+            "post_ai_sl_atr": ai.get("sl_atr_mult", ""),
+            "post_ai_tp_rr": ai.get("tp_rr", ""),
+            "risk_cap_usc": (setup.get("lot_sizing") or {}).get("hard_cap_usc", ""),
+            "projected_risk_usc": setup.get("projected_risk_usc", ""),
+            "actual_risk_usc": setup.get("actual_risk_usc", ""),
+            "fill_time_utc": setup.get("fill_time_utc", ""),
+            "signal_age_sec": setup.get("signal_age_sec", ""),
+        })
         RECORDER.record(symbol=symbol, direction=direction, setup_name=setup_name,
                         candle_time=candle_time, decision=decision, reason=reason,
                         features=features, ticket=ticket, lot=lot, version=cfg.get("version", ""),
-                        context=dict(context or {}, market_session=get_market_session()),
+                        context=enriched_ctx,
                         bar_minutes=bar_minutes)
     except Exception as error:
         log_warning("engine.signal_capture", f"{symbol}: {type(error).__name__}: {error}")
@@ -427,7 +464,7 @@ def manage_active_positions_and_exits(bot: TelegramBot):
             risk = load_risk_state()
         except (MT5DataError, OSError, ValueError, TypeError):
             risk = {"halted": False, "data_available": False}
-    if risk.get("halted") and risk.get("halt_type") in ("daily_loss", "manual"):
+    if risk.get("liquidation_required") or (risk.get("halted") and risk.get("halt_type") in ("daily_loss", "manual")):
         result = emergency_lockdown(manual=False)
         # Runs every 2s while halted; notify on closures, and on failures (e.g.
         # market closed) at most once per LOCKDOWN_RENOTIFY_SEC.
@@ -831,7 +868,55 @@ def manage_active_positions_and_exits(bot: TelegramBot):
             log_error("engine.manage_positions", pos_err, extra={"ticket": p.get("ticket"), "symbol": p.get("symbol")})
 
 
-def _record_entry_decision(cfg, symbol, setup, decision, reason, lot=None, ticket=None):
+def _h1_aligned_strong(multi_tf: Optional[dict], direction: str, cfg: dict) -> bool:
+    """Checks closed 1h EMA20/50 alignment and trend_strength >= min_trend_strength."""
+    if not isinstance(multi_tf, dict) or direction not in ("BUY", "SELL"):
+        return False
+    h1 = multi_tf.get("1h")
+    if h1 is None or not isinstance(h1, pd.DataFrame) or len(h1) < 55:
+        return False
+    try:
+        from sal_trade.strategy import calculate_ema
+        qt_cfg = (cfg or {}).get("quant_trend") or {}
+        fast_p = int(qt_cfg.get("ema_fast", 20))
+        slow_p = int(qt_cfg.get("ema_slow", 50))
+        atr_p = int(qt_cfg.get("atr_period", 14))
+        min_ts = float(qt_cfg.get("min_trend_strength", 0.48))
+        ef = float(calculate_ema(h1["close"], fast_p).iloc[-1])
+        es = float(calculate_ema(h1["close"], slow_p).iloc[-1])
+        atr_v = float(calculate_atr(h1, atr_p).iloc[-1])
+        if not (np.isfinite(ef) and np.isfinite(es) and np.isfinite(atr_v) and atr_v > 0):
+            return False
+        ts = abs(ef - es) / atr_v
+        if ts < min_ts:
+            return False
+        return (ef > es) if direction == "BUY" else (ef < es)
+    except Exception:
+        return False
+
+
+def rank_candidates(candidates: List[Dict[str, Any]], config: dict) -> List[Dict[str, Any]]:
+    """Orders simultaneous M15 candidates without forcing H1 as a hard filter.
+
+    When experiments.h1_priority_ordering is false (live default), keeps exact config order.
+    """
+    exp_cfg = (config or {}).get("experiments") or {}
+    if not exp_cfg.get("h1_priority_ordering", False):
+        return list(candidates)
+    core_set = set((config or {}).get("watched_symbols") or [])
+
+    def sort_key(item):
+        is_extra = 0 if item.get("symbol") in core_set else 1
+        h1_ok = 0 if item.get("h1_aligned_strong") else 1
+        ts = float(item.get("trend_strength") or 0.0)
+        idx = int(item.get("order_idx") or 0)
+        return (is_extra, h1_ok, -ts, idx)
+
+    return sorted(candidates, key=sort_key)
+
+
+def _record_entry_decision(cfg, symbol, setup, decision, reason, lot=None, ticket=None, *,
+                           event_kind=None, cancel_reason="", attempt=None):
     tf = cfg.get("timeframe", "15m")
     candle = setup.get("time") or ""
     account = cfg.get("mt5", {})
@@ -839,8 +924,35 @@ def _record_entry_decision(cfg, symbol, setup, decision, reason, lot=None, ticke
                                   account.get("magic"), symbol, tf, candle)))
     ai = setup.get("ai_filter") or {}
     usage = ai.get("usage") if isinstance(ai.get("usage"), dict) else {}
+    decision_id = hashlib.sha256(identity.encode()).hexdigest()[:24] if candle else ""
+    post_tech = {"SKIPPED_EXPOSURE", "SKIPPED_CLUSTER", "SKIPPED_LOT", "REJECTED_RISK",
+                 "REJECTED_PREFLIGHT", "FAILED", "EXECUTED", "AUTO_DISABLED"}
+    raw_code = str(setup.get("reason_code") or "").strip()
+    if decision in post_tech and (not raw_code or raw_code == "SETUP_READY"):
+        raw_code = decision
+    if event_kind is None:
+        if decision == "CANDLE_EXPIRED" and str(setup.get("stage") or "preflight").lower() == "preflight":
+            event_kind = "feed_wait"
+        elif decision == "CANDLE_EXPIRED":
+            event_kind = "retest_expiry" if setup.get("trigger_time") else "order_expiry"
+        elif decision in ("AI_PENDING", "AI_RETRY_PENDING"):
+            event_kind = "ai_attempt"
+        elif decision in ("ORDER_PENDING", "ORDER_RETRY_PENDING"):
+            event_kind = "order_attempt"
+        else:
+            event_kind = "conclusion"
+    is_final = event_kind == "conclusion" and decision not in ("AI_PENDING", "AI_RETRY_PENDING", "ORDER_RETRY_PENDING", "ORDER_PENDING")
+    data_age_sec = setup.get("signal_age_sec", "")
+    if data_age_sec == "" and candle:
+        try:
+            bar_ts = pd.to_datetime(candle, utc=True, errors="coerce")
+            if pd.notna(bar_ts):
+                data_age_sec = round(max(0.0, time.time() - (bar_ts.timestamp() + _bar_tf_seconds(tf, 900))), 1)
+        except Exception:
+            data_age_sec = ""
     row = dict(setup, symbol=symbol, time=candle, timeframe=tf, ticket=ticket,
-               decision_id=hashlib.sha256(identity.encode()).hexdigest()[:24] if candle else "",
+               decision_id=decision_id,
+               reason_code=raw_code,
                direction=setup.get("direction") or setup.get("direction_candidate", ""),
                ai_status=ai.get("status") or ("approved" if ai.get("enabled") and ai.get("approved")
                                                else "rejected" if ai.get("enabled") else "not_checked"),
@@ -850,7 +962,14 @@ def _record_entry_decision(cfg, symbol, setup, decision, reason, lot=None, ticke
                ai_confidence_min=ai.get("confidence_min", ""),
                ai_latency_ms=ai.get("latency_ms", ""),
                ai_total_tokens=usage.get("total_tokens", ""),
-               ai_cost_milli_idr=usage.get("cost_milli_idr", ""))
+               ai_cost_milli_idr=usage.get("cost_milli_idr", ""),
+               event_kind=event_kind,
+               attempt="" if attempt is None else attempt,
+               data_age_sec=data_age_sec,
+               strategy_version=cfg.get("version", ""),
+               cancel_reason=cancel_reason,
+               is_final="1" if is_final else "0")
+    setup["decision_id"] = decision_id
     LAST_ENTRY_DECISION[symbol] = dict(row, decision=decision, reason=reason, observed_at=time.time())
     if candle:
         LAST_CANDLE_DECISION[symbol] = LAST_ENTRY_DECISION[symbol]
@@ -858,14 +977,44 @@ def _record_entry_decision(cfg, symbol, setup, decision, reason, lot=None, ticke
 
 
 class _AIWorker:
-    """Run provider I/O off the engine loop concurrently across symbols."""
+    """Run provider I/O off the engine loop concurrently across symbols.
 
-    def __init__(self):
+    Tracks notified completions so an unconsumed completed future cannot cause
+    repeated 1s early-scan wake-ups, and prunes stale/cancelled futures explicitly.
+    """
+
+    def __init__(self, *, max_age_sec: float = 900.0):
         self.pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="entry-ai")
         self.futures: Dict[tuple, Any] = {}
+        self.submitted_at: Dict[tuple, float] = {}
+        self._wake_emitted: set = set()
+        self.max_age_sec = float(max_age_sec)
 
     def has_completed_futures(self) -> bool:
-        return any(fut.done() for fut in self.futures.values())
+        """Returns True at most once per newly completed future until consumed or pruned."""
+        newly_done = [k for k, fut in self.futures.items() if fut.done() and k not in self._wake_emitted]
+        if newly_done:
+            self._wake_emitted.update(newly_done)
+            return True
+        return False
+
+    def prune_obsolete(self, symbol: Optional[str] = None, *, keep_bar: Optional[str] = None,
+                       now: Optional[float] = None, reason: str = "obsolete") -> List[tuple]:
+        cur = float(now if now is not None else time.time())
+        removed = []
+        for k in list(self.futures.keys()):
+            sym, bar_stamp, _, _ = k
+            if symbol is not None and sym != symbol:
+                continue
+            age = cur - self.submitted_at.get(k, cur)
+            expired = age > self.max_age_sec
+            replaced = keep_bar is not None and bar_stamp != keep_bar
+            if expired or replaced or (symbol is not None and keep_bar is None):
+                self.futures.pop(k, None)
+                self.submitted_at.pop(k, None)
+                self._wake_emitted.discard(k)
+                removed.append((k, reason if not expired else "expired"))
+        return removed
 
     def evaluate(self, context, config):
         from sal_trade.ai_filter import evaluate_ai_filter
@@ -877,12 +1026,17 @@ class _AIWorker:
             if not existing.done():
                 return pending
             self.futures.pop(key, None)
+            self.submitted_at.pop(key, None)
+            self._wake_emitted.discard(key)
             return existing.result()
-        # Prune completed futures from older bars/symbols to keep memory bounded
+        # Prune older bar futures for the same symbol so memory stays bounded.
         stale = [k for k, fut in self.futures.items() if k[0] == key[0] and k != key and fut.done()]
         for k in stale:
             self.futures.pop(k, None)
+            self.submitted_at.pop(k, None)
+            self._wake_emitted.discard(k)
         self.futures[key] = self.pool.submit(evaluate_ai_filter, context, config)
+        self.submitted_at[key] = time.time()
         return pending
 
 
@@ -976,6 +1130,15 @@ def scan_markets_and_execute(bot: TelegramBot, *, ai_worker=None) -> List[Dict[s
         if now - LOCKDOWN_NOTICE.get("guard_ts", 0.0) >= LOCKDOWN_RENOTIFY_SEC:
             LOCKDOWN_NOTICE["guard_ts"] = now
             print(f"Protection: {protect['global_pause']}")
+            if protect.get("history_unavailable"):
+                try:
+                    bot.send_message(
+                        f"⚠️ *PROTEKSI RIWAYAT MT5*: Entry baru ditahan ({protect.get('history_status', 'failed')}). "
+                        f"Posisi terbuka tetap dikelola.\nAlasan: {protect['global_pause']}",
+                        parse_mode=None,
+                    )
+                except Exception:
+                    pass
         return results
 
     if quant and len(open_positions) >= int(cfg.get("max_open_trades", 4)):
@@ -986,63 +1149,148 @@ def scan_markets_and_execute(bot: TelegramBot, *, ai_worker=None) -> List[Dict[s
         return results
 
     capture = signal_capture_enabled(cfg)
+    cluster_snapshot = ",".join(f"{k}:{v}" for k, v in sorted(cluster_counts.items()))
     base_context = {"open_positions": len(open_positions),
-                    "available_budget_usc": risk_state.get("available_entry_budget_usc", "")}
+                    "available_budget_usc": risk_state.get("available_entry_budget_usc", ""),
+                    "cluster_snapshot": cluster_snapshot}
 
     def capture_ctx(symbol):
         age = recent_losses.get(symbol)
         return dict(base_context, minutes_since_symbol_loss=round(age / 60, 1) if age is not None else "")
 
-    for s in symbols:
+    def prune_worker(symbol, *, keep_bar=None, reason="obsolete"):
+        if ai_worker is not None and hasattr(ai_worker, "prune_obsolete"):
+            ai_worker.prune_obsolete(symbol, keep_bar=keep_bar, now=now, reason=reason)
+
+    if ai_worker is not None and hasattr(ai_worker, "prune_obsolete"):
+        ai_worker.prune_obsolete(now=now, reason="ttl_expired")
+
+    exp_cfg = cfg.get("experiments") or {}
+    core_symbols = list(symbols)
+    scan_symbols = list(symbols)
+    extra_symbols = set()
+    if quant and exp_cfg.get("audusd_conditional_enabled", False) and "AUDUSDc" not in scan_symbols:
+        scan_symbols.append("AUDUSDc")
+        extra_symbols.add("AUDUSDc")
+    if quant and exp_cfg.get("gbpjpy_secondary_enabled", False) and "GBPJPYc" not in scan_symbols:
+        scan_symbols.append("GBPJPYc")
+        extra_symbols.add("GBPJPYc")
+
+    # Separate candidate collection/ranking when experimental priority ordering is enabled;
+    # otherwise preserve exact sequential config order.
+    ordered_scan = []
+    if quant and (exp_cfg.get("h1_priority_ordering", False) or extra_symbols):
+        prefetched = []
+        for idx, s in enumerate(scan_symbols):
+            if s in open_symbols:
+                prune_worker(s, reason="position_open")
+                observe(s, "POSITION_OPEN", "Posisi pada simbol ini masih terbuka")
+                continue
+            if s in extra_symbols:
+                if s == "AUDUSDc" and len(open_positions) > 1:
+                    observe(s, "SKIPPED_EXTRA_CAPACITY", "AUDUSDc hanya diizinkan saat posisi terbuka <= 1")
+                    continue
+                if any(p.get("symbol") in extra_symbols for p in open_positions):
+                    observe(s, "SKIPPED_EXTRA_CAPACITY", "Sudah ada posisi simbol tambahan terbuka")
+                    continue
+            if not is_market_open(s):
+                prune_worker(s, reason="market_unavailable")
+                observe(s, "MARKET_UNAVAILABLE", "Pasar tidak tersedia atau tick tidak segar")
+                continue
+            quote = get_current_quote(s)
+            df = get_ohlcv(s, timeframe=tf, count=250, closed_only=True) if quote else None
+            if not quote or df is None or (isinstance(df, pd.DataFrame) and df.empty):
+                observe(s, "CANDLES_UNAVAILABLE" if quote else "QUOTE_UNAVAILABLE",
+                        "Candle tertutup belum tersedia" if quote else "Kuotasi MT5 belum tersedia")
+                continue
+            mtf = get_multi_timeframe_ohlcv(s, timeframes=retest.timeframes(cfg), closed_only=True)
+            off = _evaluate_quant_trend_offline(s, df, quote, mtf, cfg)
+            dir_hint = off.get("direction") or off.get("direction_candidate") or ""
+            h1_ok = _h1_aligned_strong(mtf, dir_hint, cfg)
+            if s == "AUDUSDc" and s in extra_symbols and off.get("has_setup") and not h1_ok:
+                observe(s, "SKIPPED_AUDUSD_H1", "AUDUSDc bersyarat memerlukan H1 searah dan kuat")
+                continue
+            prefetched.append({
+                "symbol": s,
+                "order_idx": idx,
+                "quote": quote,
+                "df": df,
+                "multi_tf": mtf,
+                "h1_aligned_strong": h1_ok,
+                "trend_strength": float(off.get("trend_strength") or 0.0),
+            })
+        ordered_scan = rank_candidates(prefetched, cfg)
+    else:
+        ordered_scan = [{"symbol": s, "order_idx": idx} for idx, s in enumerate(scan_symbols)]
+
+    for cand in ordered_scan:
+        s = cand["symbol"]
         try:
             if s in open_symbols:
+                prune_worker(s, reason="position_open")
                 observe(s, "POSITION_OPEN", "Posisi pada simbol ini masih terbuka")
                 continue
             if s in recent_losses and recent_losses[s] < loss_cooldown:
+                prune_worker(s, reason="loss_cooldown")
                 observe(s, "SKIPPED_LOSS_COOLDOWN", "Jeda setelah posisi rugi masih aktif")
                 if capture:
                     shadow_skipped_symbol(s, cfg, tf, "SKIPPED_LOSS_COOLDOWN",
                                           f"{int(recent_losses[s] // 60)} min after loss", capture_ctx(s))
                 continue
             if s in protect["paused_symbols"]:
+                prune_worker(s, reason="protection_paused")
                 observe(s, "SKIPPED_PROTECTION", protect["paused_symbols"][s])
                 if capture:
                     shadow_skipped_symbol(s, cfg, tf, "SKIPPED_PROTECTION", protect["paused_symbols"][s], capture_ctx(s))
                 continue
             failed = LAST_FAILED.get(s)
             if failed and now - failed[0] < FAILED_ORDER_BACKOFF_SEC:
+                prune_worker(s, reason="broker_cooldown")
                 observe(s, "BROKER_COOLDOWN", failed[1])
                 continue
             cluster = get_symbol_cluster(s)
             cluster_cap = int(cfg.get("max_positions_per_cluster") or 0)
             if quant and cluster_cap > 0 and cluster_counts.get(cluster, 0) >= cluster_cap:
+                prune_worker(s, reason="cluster_full")
                 observe(s, "SKIPPED_CLUSTER", f"Batas posisi kelompok {cluster} tercapai")
                 continue
-            if not is_market_open(s):
-                observe(s, "MARKET_UNAVAILABLE", "Pasar tidak tersedia atau tick tidak segar")
-                continue
+            if "quote" in cand and "df" in cand:
+                quote, df = cand["quote"], cand["df"]
+            else:
+                if not is_market_open(s):
+                    prune_worker(s, reason="market_unavailable")
+                    observe(s, "MARKET_UNAVAILABLE", "Pasar tidak tersedia atau tick tidak segar")
+                    continue
 
-            cooldown = int(cfg.get("symbol_cooldown_sec", 180))
-            last_t = LAST_ALERTED.get(s, 0)
-            if now - last_t < cooldown:
-                observe(s, "SYMBOL_COOLDOWN", "Jeda entry simbol masih aktif")
-                continue
+                cooldown = int(cfg.get("symbol_cooldown_sec", 180))
+                last_t = LAST_ALERTED.get(s, 0)
+                if now - last_t < cooldown:
+                    prune_worker(s, reason="symbol_cooldown")
+                    observe(s, "SYMBOL_COOLDOWN", "Jeda entry simbol masih aktif")
+                    continue
 
-            quote = get_current_quote(s)
-            if not quote:
-                observe(s, "QUOTE_UNAVAILABLE", "Kuotasi MT5 belum tersedia")
-                continue
+                quote = get_current_quote(s)
+                if not quote:
+                    observe(s, "QUOTE_UNAVAILABLE", "Kuotasi MT5 belum tersedia")
+                    continue
 
-            df = get_ohlcv(s, timeframe=tf, count=250, closed_only=True)
-            if df is None or (isinstance(df, pd.DataFrame) and df.empty):
-                observe(s, "CANDLES_UNAVAILABLE", "Candle tertutup belum tersedia")
-                continue
+                df = get_ohlcv(s, timeframe=tf, count=250, closed_only=True)
+                if df is None or (isinstance(df, pd.DataFrame) and df.empty):
+                    observe(s, "CANDLES_UNAVAILABLE", "Candle tertutup belum tersedia")
+                    continue
+            if "quote" in cand:
+                cooldown = int(cfg.get("symbol_cooldown_sec", 180))
+                last_t = LAST_ALERTED.get(s, 0)
+                if now - last_t < cooldown:
+                    prune_worker(s, reason="symbol_cooldown")
+                    observe(s, "SYMBOL_COOLDOWN", "Jeda entry simbol masih aktif")
+                    continue
             bar_stamp = str(df["date"].iloc[-1]) if "date" in df.columns and len(df) else ""
             if strategy_mode == "swing_donchian":
                 already_done, bar_stamp = _is_bar_already_processed(s, df, tf, now, magics, default_sec=3600)
                 if already_done:
                     continue
-                multi_tf = get_multi_timeframe_ohlcv(s, timeframes=["1d"], closed_only=True)
+                multi_tf = cand.get("multi_tf") if "multi_tf" in cand else get_multi_timeframe_ohlcv(s, timeframes=["1d"], closed_only=True)
                 setup = evaluate_market_setup(
                     s, df, spread_price=quote["spread_price"], digits=quote["digits"],
                     multi_tf_dfs=multi_tf, config=cfg
@@ -1052,8 +1300,10 @@ def scan_markets_and_execute(bot: TelegramBot, *, ai_worker=None) -> List[Dict[s
                     bar = pd.to_datetime(bar_stamp, utc=True, errors="coerce")
                     tf_seconds = _bar_tf_seconds(tf, 900)
                     if pd.isna(bar) or not bar.timestamp() + tf_seconds <= now < bar.timestamp() + 2 * tf_seconds:
+                        prune_worker(s, keep_bar=bar_stamp, reason="candle_expired")
                         observe(s, "CANDLE_EXPIRED", "Candle tertutup terbaru belum tersedia", stamp=bar_stamp)
                         continue
+                prune_worker(s, keep_bar=bar_stamp, reason="new_bar")
                 slot = int(now // 300)
                 if use_retest and LAST_RETEST_WAIT.get(s) == (bar_stamp, slot):
                     continue
@@ -1063,7 +1313,7 @@ def scan_markets_and_execute(bot: TelegramBot, *, ai_worker=None) -> List[Dict[s
                 already_done, bar_stamp = _is_bar_already_processed(s, df, tf, now, magics, default_sec=900)
                 if already_done:
                     continue
-                multi_tf = get_multi_timeframe_ohlcv(s, timeframes=retest.timeframes(cfg), closed_only=True)
+                multi_tf = cand.get("multi_tf") if "multi_tf" in cand else get_multi_timeframe_ohlcv(s, timeframes=retest.timeframes(cfg), closed_only=True)
                 retry = ENTRY_RETRY.get(s)
                 options = {}
                 if use_retest:
@@ -1077,6 +1327,13 @@ def scan_markets_and_execute(bot: TelegramBot, *, ai_worker=None) -> List[Dict[s
                     multi_tf_dfs=multi_tf, config=cfg, **options
                 )
                 setup.setdefault("time", bar_stamp)
+                if exp_cfg.get("track_post_cooldown_freshness", True) and bar_stamp:
+                    try:
+                        b_ts = pd.to_datetime(bar_stamp, utc=True, errors="coerce")
+                        if pd.notna(b_ts):
+                            setup["signal_age_sec"] = round(max(0.0, now - (b_ts.timestamp() + _bar_tf_seconds(tf, 900))), 1)
+                    except Exception:
+                        pass
                 sig_lbl = setup.get("direction", "none") if setup.get("has_setup") else "none"
                 reg_lbl = setup.get("regime", "SIDEWAYS")
                 print(f"[INFO] Price={setup.get('close', df['close'].iloc[-1])} Signal={sig_lbl} Regime={reg_lbl} Position={'YES' if s in open_symbols else 'NO'}")
@@ -1178,6 +1435,15 @@ def scan_markets_and_execute(bot: TelegramBot, *, ai_worker=None) -> List[Dict[s
                 return True
 
             if setup.get("has_setup"):
+                # Conditional extra-symbol capacity re-check (prevents opening after core fills in same scan).
+                if quant and s in extra_symbols:
+                    if s == "AUDUSDc" and len(open_symbols) > 1:
+                        decide("SKIPPED_EXTRA_CAPACITY", "AUDUSDc hanya diizinkan saat posisi terbuka <= 1")
+                        continue
+                    if open_symbols & extra_symbols:
+                        decide("SKIPPED_EXTRA_CAPACITY", "Sudah ada posisi simbol tambahan terbuka")
+                        continue
+
                 # Portfolio exposure cap with USD polarity awareness (USDCAD/USDJPY inverted).
                 eff_dir = effective_exposure_direction(s, setup["direction"])
                 same_cap = int(cfg.get("max_same_direction_positions") or 0)
@@ -1265,6 +1531,7 @@ def scan_markets_and_execute(bot: TelegramBot, *, ai_worker=None) -> List[Dict[s
                         if bar_stamp:
                             LAST_SCANNED_BAR[s] = bar_stamp
                         LAST_FAILED.pop(s, None)
+                        open_symbols.add(s)
                         direction_counts[eff_dir] = direction_counts.get(eff_dir, 0) + 1
                         cluster_counts[cluster] = cluster_counts.get(cluster, 0) + 1
                         risk_info = exec_res["risk_info"]
@@ -1291,11 +1558,22 @@ def scan_markets_and_execute(bot: TelegramBot, *, ai_worker=None) -> List[Dict[s
                                              if exec_res.get("fill_net_risk_usc") is not None
                                              else exec_res.get("fill_risk_usc", "")),
                             risk_variance_usc=exec_res.get("risk_variance_usc", ""),
+                            fill_time_utc=datetime.fromtimestamp(float(exec_res.get("time") or now), tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
                         )
+                        if exec_res.get("risk_limit_breached"):
+                            breach_msg = (
+                                f"Risiko aktual {s} ({setup['actual_risk_usc']} USC) melebihi batas "
+                                f"{exec_res.get('risk_limit_usc')} USC pada tiket #{exec_res.get('ticket')}; "
+                                "entry baru dihentikan (SL broker tetap aktif)."
+                            )
+                            halt_new_entries(breach_msg, halt_type="risk_breach")
+                            bot.send_message(f"🚨 *PERINGATAN BATAS RISIKO PASCA-FILL*\n{breach_msg}", parse_mode=None)
                         decide("EXECUTED", f"ticket {exec_res.get('ticket')}", lot=lot, ticket=exec_res.get("ticket"))
                         card = format_executed_trade_card(setup, exec_res, risk_info, lot)
                         bot.send_message(card)
                         print(f"✅ Full-Auto Executed: {s} {setup['direction']} {lot} Lot (Ticket #{exec_res['ticket']})")
+                        if exec_res.get("risk_limit_breached"):
+                            break
                     elif exec_res.get("risk_rejected"):
                         print(f"Skipping {s}: {exec_res.get('error')}")
                         if not quant:
@@ -1967,15 +2245,102 @@ def _safe_tg_text(value: Any) -> str:
     return str(value or "").replace("`", "'").replace("*", "").replace("_", " ").strip()
 
 
+def _position_open_timestamp(position: Dict[str, Any]) -> Optional[float]:
+    """Extracts UTC open epoch seconds from MT5 adapter (`open_time_ts`) or legacy fields."""
+    for field in ("open_time_ts", "open_time"):
+        raw = position.get(field)
+        if raw is None or isinstance(raw, bool) or raw == "":
+            continue
+        try:
+            opened = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if np.isfinite(opened) and opened > 0:
+            return opened
+    raw_str = position.get("time_open")
+    if isinstance(raw_str, str) and raw_str.strip():
+        try:
+            ts = pd.to_datetime(raw_str.strip().removesuffix(" UTC"), utc=True, errors="coerce")
+            if pd.notna(ts):
+                return float(ts.timestamp())
+        except Exception:
+            return None
+    return None
+
+
 def _position_open_minutes(position: Dict[str, Any], now_ts: float) -> float:
-    open_time = position.get("open_time")
-    if not open_time:
-        return 0.0
-    try:
-        opened = float(open_time)
-    except (TypeError, ValueError):
+    opened = _position_open_timestamp(position)
+    if opened is None:
         return 0.0
     return max(0.0, (float(now_ts) - opened) / 60.0)
+
+
+_REVIEW_STATE_PATH = os.path.join(os.path.dirname(__file__), "position_review_state.json")
+
+
+def _load_review_timestamps() -> None:
+    try:
+        if not os.path.exists(_REVIEW_STATE_PATH):
+            return
+        import json as _json
+        with open(_REVIEW_STATE_PATH, encoding="utf-8") as handle:
+            data = _json.load(handle)
+        if isinstance(data, dict):
+            for k, v in data.items():
+                try:
+                    _POSITION_AI_REVIEW_TS.setdefault(int(k), float(v))
+                except (TypeError, ValueError):
+                    continue
+    except Exception:
+        pass
+
+
+def _save_review_timestamps() -> None:
+    try:
+        from sal_trade.runtime import atomic_json
+        atomic_json(_REVIEW_STATE_PATH, {str(k): float(v) for k, v in _POSITION_AI_REVIEW_TS.items()})
+    except Exception:
+        pass
+
+
+class _PositionReviewWorker:
+    """Bounded async executor so periodic AI position reviews never stall risk/scan loops."""
+
+    def __init__(self, *, max_workers: int = 2, max_inflight: int = 4):
+        self.pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="pos-review-ai")
+        self.futures: Dict[int, tuple[Any, Dict[str, Any], float]] = {}
+        self.max_inflight = int(max_inflight)
+
+    def submit(self, position: Dict[str, Any], cfg: dict, now_val: float, reviewer=None) -> bool:
+        ticket = int(position.get("ticket") or 0)
+        if not ticket or ticket in self.futures or len(self.futures) >= self.max_inflight:
+            return False
+        snap = dict(position)
+        fut = self.pool.submit(
+            evaluate_open_position_with_ai, snap, cfg, now_ts=now_val, ai_reviewer=reviewer
+        )
+        self.futures[ticket] = (fut, snap, now_val)
+        return True
+
+    def pop_completed(self) -> List[tuple[int, Dict[str, Any], Optional[Dict[str, Any]], Optional[Exception]]]:
+        done = []
+        for ticket, (fut, snap, _ts) in list(self.futures.items()):
+            if not fut.done():
+                continue
+            self.futures.pop(ticket, None)
+            try:
+                done.append((ticket, snap, fut.result(), None))
+            except Exception as err:
+                done.append((ticket, snap, None, err))
+        return done
+
+    def prune_closed(self, active_tickets: set) -> None:
+        for ticket in list(self.futures.keys()):
+            if ticket not in active_tickets:
+                self.futures.pop(ticket, None)
+
+    def shutdown(self) -> None:
+        self.pool.shutdown(wait=False, cancel_futures=True)
 
 
 def _compute_position_r_and_risk(position: Dict[str, Any]) -> Tuple[float, float]:
@@ -2214,7 +2579,9 @@ def handle_ai_positions_command(bot: TelegramBot, *, ai_reviewer=None):
     for p in positions:
         review = evaluate_open_position_with_ai(p, cfg, now_ts=now_ts, ai_reviewer=ai_reviewer)
         _POSITION_AI_REVIEW_TS[int(p["ticket"])] = now_ts
-        card = format_ai_position_review_card(p, review, rate=rate)
+        card = format_ai_position_review_card(
+            p, review, rate=rate, title_prefix=f"🧠 *REVIEW AI MANUAL POSISI #{int(p['ticket'])}*"
+        )
         markup = {
             "inline_keyboard": [
                 [
@@ -2226,14 +2593,97 @@ def handle_ai_positions_command(bot: TelegramBot, *, ai_reviewer=None):
         bot.send_message(card, reply_markup=markup)
 
 
+def _apply_periodic_review_result(
+    bot: TelegramBot,
+    live_pos: Dict[str, Any],
+    snapshot_pos: Dict[str, Any],
+    review: Dict[str, Any],
+    rev_cfg: dict,
+    *,
+    rate: float,
+    now_val: float,
+) -> bool:
+    """Re-validates ticket/direction/age/SL against live MT5 state before alerting or moving BEP."""
+    ai = review.get("ai") or {}
+    if ai.get("status") != "ok":
+        return False
+    ticket = int(live_pos["ticket"])
+    if (str(live_pos.get("symbol")) != str(snapshot_pos.get("symbol"))
+            or str(live_pos.get("direction")).upper() != str(snapshot_pos.get("direction")).upper()):
+        return False
+    min_open_min = max(0.0, float(rev_cfg.get("min_open_minutes", 10)))
+    if _position_open_minutes(live_pos, now_val) < min_open_min:
+        return False
+
+    alert_conf_min = float(rev_cfg.get("alert_confidence_min", 70.0))
+    notify_aligned = bool(rev_cfg.get("notify_when_aligned", False))
+    auto_move_bep = bool(rev_cfg.get("auto_move_bep", False))
+    min_bep_r = float(rev_cfg.get("min_bep_profit_r", 0.4))
+    auto_close = bool(rev_cfg.get("auto_close_on_reversal", False))
+
+    action = str(ai.get("action") or "HOLD").upper()
+    aligned = bool(ai.get("aligned", True))
+    conf = float(ai.get("confidence") or 0.0)
+    current_r, _ = _compute_position_r_and_risk(live_pos)
+    review = dict(review, current_r=current_r, open_minutes=_position_open_minutes(live_pos, now_val))
+    open_px = float(live_pos.get("price_open") or 0.0)
+    cur_sl = float(live_pos.get("sl") or 0.0)
+    direction = str(live_pos.get("direction") or "").upper()
+    sl_already_better = bool(
+        open_px > 0 and cur_sl > 0 and ((direction == "BUY" and cur_sl >= open_px) or (direction == "SELL" and cur_sl <= open_px))
+    )
+
+    auto_note = None
+    if auto_close and action == "EXIT_NOW" and not aligned and conf >= alert_conf_min:
+        res_close = close_position_by_ticket(ticket, comment="AI-PosReview")
+        if res_close.get("success"):
+            auto_note = f"Posisi ditutup otomatis oleh Review AI Berkala di {res_close.get('price')}"
+    elif (auto_move_bep and action in ("MOVE_BEP", "EXIT_NOW")
+          and conf >= alert_conf_min and current_r >= min_bep_r and not sl_already_better):
+        res_bep = modify_position_bep(ticket)
+        if res_bep.get("success") and not res_bep.get("already_set"):
+            auto_note = f"SL otomatis digeser ke BEP ({res_bep.get('new_sl')})"
+
+    should_notify = (
+        notify_aligned
+        or bool(auto_note)
+        or action == "MOVE_BEP"
+        or action == "EXIT_NOW"
+        or (not aligned and conf >= alert_conf_min)
+    )
+    if not should_notify:
+        return False
+
+    prefix = (
+        f"🚨 *PERINGATAN REVIEW AI BERKALA #{ticket}*"
+        if (action == "EXIT_NOW" or not aligned) else
+        f"🔄 *REVIEW AI BERKALA #{ticket}*"
+    )
+    card = format_ai_position_review_card(
+        live_pos, review, rate=rate, title_prefix=prefix, auto_bep_note=auto_note
+    )
+    markup = {
+        "inline_keyboard": [
+            [
+                {"text": "🛡️ Geser BEP", "callback_data": f"bep_{ticket}"},
+                {"text": "❌ Tutup Posisi", "callback_data": f"close_{ticket}"},
+            ]
+        ]
+    }
+    bot.send_message(card, reply_markup=markup)
+    return True
+
+
 def review_open_positions_with_ai(
     bot: TelegramBot,
     cfg: dict,
     *,
     now_ts: Optional[float] = None,
     ai_reviewer=None,
+    review_worker: Optional[_PositionReviewWorker] = None,
+    persist_state: bool = False,
 ) -> int:
-    """Periodic background AI check for open trades; alerts or protects BEP on thesis change."""
+    """Periodic background AI check for open trades; non-blocking when review_worker is supplied."""
     rev_cfg = (cfg or {}).get("ai_position_review") or {}
     if not rev_cfg.get("enabled", True):
         return 0
@@ -2246,23 +2696,45 @@ def review_open_positions_with_ai(
         return 0
 
     now_val = float(now_ts if now_ts is not None else time.time())
-    active_tickets = {int(p["ticket"]) for p in positions}
+    by_ticket = {int(p["ticket"]): p for p in positions}
+    active_tickets = set(by_ticket.keys())
+    removed = False
     for old_ticket in list(_POSITION_AI_REVIEW_TS.keys()):
         if old_ticket not in active_tickets:
             _POSITION_AI_REVIEW_TS.pop(old_ticket, None)
+            removed = True
+    if review_worker is not None:
+        review_worker.prune_closed(active_tickets)
+    if persist_state and removed:
+        _save_review_timestamps()
     if not positions:
         return 0
 
     interval_sec = max(60.0, float(rev_cfg.get("interval_minutes", 30)) * 60.0)
     min_open_min = max(0.0, float(rev_cfg.get("min_open_minutes", 10)))
-    alert_conf_min = float(rev_cfg.get("alert_confidence_min", 70.0))
-    notify_aligned = bool(rev_cfg.get("notify_when_aligned", False))
-    auto_move_bep = bool(rev_cfg.get("auto_move_bep", True))
-    min_bep_r = float(rev_cfg.get("min_bep_profit_r", 0.4))
-    auto_close = bool(rev_cfg.get("auto_close_on_reversal", False))
-
     rate = idr_rate()
     notified = 0
+
+    if review_worker is not None:
+        for ticket, snap, review, err in review_worker.pop_completed():
+            live_pos = by_ticket.get(ticket)
+            if err is not None or live_pos is None or review is None:
+                continue
+            if _apply_periodic_review_result(bot, live_pos, snap, review, rev_cfg, rate=rate, now_val=now_val):
+                notified += 1
+        for p in positions:
+            ticket = int(p["ticket"])
+            if _position_open_minutes(p, now_val) < min_open_min:
+                continue
+            last_checked = _POSITION_AI_REVIEW_TS.get(ticket, 0.0)
+            if last_checked and (now_val - last_checked) < interval_sec:
+                continue
+            if review_worker.submit(p, cfg, now_val, reviewer=ai_reviewer):
+                _POSITION_AI_REVIEW_TS[ticket] = now_val
+                if persist_state:
+                    _save_review_timestamps()
+        return notified
+
     for p in positions:
         ticket = int(p["ticket"])
         if _position_open_minutes(p, now_val) < min_open_min:
@@ -2270,56 +2742,12 @@ def review_open_positions_with_ai(
         last_checked = _POSITION_AI_REVIEW_TS.get(ticket, 0.0)
         if last_checked and (now_val - last_checked) < interval_sec:
             continue
-
         _POSITION_AI_REVIEW_TS[ticket] = now_val
+        if persist_state:
+            _save_review_timestamps()
         review = evaluate_open_position_with_ai(p, cfg, now_ts=now_val, ai_reviewer=ai_reviewer)
-        ai = review.get("ai") or {}
-        if ai.get("status") != "ok":
-            continue
-
-        action = str(ai.get("action") or "HOLD").upper()
-        aligned = bool(ai.get("aligned", True))
-        conf = float(ai.get("confidence") or 0.0)
-        current_r = float(review.get("current_r") or 0.0)
-
-        auto_note = None
-        if auto_close and action == "EXIT_NOW" and not aligned and conf >= alert_conf_min:
-            res_close = close_position_by_ticket(ticket, comment="AI-PosReview")
-            if res_close.get("success"):
-                auto_note = f"Posisi ditutup otomatis oleh AI Review di {res_close.get('price')}"
-        elif auto_move_bep and action in ("MOVE_BEP", "EXIT_NOW") and current_r >= min_bep_r:
-            res_bep = modify_position_bep(ticket)
-            if res_bep.get("success"):
-                auto_note = f"SL otomatis digeser ke BEP ({res_bep.get('new_sl')})"
-
-        should_notify = (
-            notify_aligned
-            or bool(auto_note)
-            or action == "MOVE_BEP"
-            or action == "EXIT_NOW"
-            or (not aligned and conf >= alert_conf_min)
-        )
-        if not should_notify:
-            continue
-
-        prefix = (
-            f"🚨 *PERINGATAN POSISI AI #{ticket}*"
-            if (action == "EXIT_NOW" or not aligned) else
-            f"🛡️ *UPDATE POSISI AI #{ticket}*"
-        )
-        card = format_ai_position_review_card(
-            p, review, rate=rate, title_prefix=prefix, auto_bep_note=auto_note
-        )
-        markup = {
-            "inline_keyboard": [
-                [
-                    {"text": "🛡️ Geser BEP", "callback_data": f"bep_{ticket}"},
-                    {"text": "❌ Tutup Posisi", "callback_data": f"close_{ticket}"},
-                ]
-            ]
-        }
-        bot.send_message(card, reply_markup=markup)
-        notified += 1
+        if _apply_periodic_review_result(bot, p, p, review, rev_cfg, rate=rate, now_val=now_val):
+            notified += 1
 
     return notified
 
@@ -2430,7 +2858,9 @@ def _run_engine_daemon():
             error_log_ts[context] = now_ts
         log_error(context, error)
 
+    _load_review_timestamps()
     ai_worker = _AIWorker()
+    review_worker = _PositionReviewWorker()
     while True:
         try:
             cfg = load_config()
@@ -2484,9 +2914,11 @@ def _run_engine_daemon():
                 except Exception as report_err:
                     report("engine.daily_report", report_err)
 
-            # 2c. Periodic AI in-trade position health review.
+            # 2c. Periodic AI in-trade position health review (non-blocking).
             try:
-                review_open_positions_with_ai(bot, cfg, now_ts=cur_time)
+                review_open_positions_with_ai(
+                    bot, cfg, now_ts=cur_time, review_worker=review_worker, persist_state=True
+                )
             except Exception as ai_pos_err:
                 report("engine.ai_position_review", ai_pos_err)
 
@@ -2507,6 +2939,7 @@ def _run_engine_daemon():
             print("\nShutting down Sal-Trade MT5 Engine...")
             bot.stop_background_io()
             ai_worker.pool.shutdown(wait=False, cancel_futures=True)
+            review_worker.shutdown()
             break
         except Exception as e:
             report("engine_daemon_loop", e)

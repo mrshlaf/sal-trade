@@ -61,6 +61,142 @@ def equity_risk_cap(dyn_cfg, equity, requested_pct=None):
     return equity * min(pct, ceiling) / 100
 
 
+def _parse_positive_pct(raw) -> Optional[float]:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) and val > 0 else None
+
+
+def resolve_risk_cap_pct(config: dict, setup: Optional[dict]) -> Tuple[Optional[float], str]:
+    """Shared risk-percentage resolver for live execution, shadow checks, and replay.
+
+    Enforces grade caps without ever inflating a lower AI-requested risk_pct:
+    - Grade B: capped at grade_b_max_risk_pct (default 1.0% when strict or configured).
+    - Grade A: capped at min(ceiling, experiments.tier_a_110_risk_pct if enabled else grade_a_max_risk_pct).
+    - Grade C: rejected when ai_filter.openai.reject_quality_c is true, else capped at min_risk_pct.
+    """
+    dyn_cfg = (config or {}).get("dynamic_lot_sizing") or {}
+    ai_oa = ((config or {}).get("ai_filter") or {}).get("openai") or {}
+    exp_cfg = (config or {}).get("experiments") or {}
+    ceiling = float(dyn_cfg.get("risk_pct", 1.5))
+    if not math.isfinite(ceiling) or ceiling <= 0:
+        raise ValueError("Invalid dynamic_lot_sizing.risk_pct")
+
+    quality = str((setup or {}).get("quality") or "").strip().upper()
+    strict_mode = bool(dyn_cfg.get("hard_risk_pct_cap", False))
+    reject_c = bool(ai_oa.get("reject_quality_c", False))
+    if quality == "C" and reject_c:
+        return None, "QUALITY_C_REJECTED"
+
+    setup_clean = ({k: v for k, v in setup.items() if k != "lot_sizing"} if isinstance(setup, dict) else None) or None
+    # Base tier risk (used when AI did not supply an explicit risk_pct).
+    risk_pct, risk_tier = determine_risk_tier(setup_clean, dyn_cfg)
+    ai_risk = _parse_positive_pct(setup.get("ai_risk_pct")) if isinstance(setup, dict) else None
+    raw_ai_risk = setup.get("ai_risk_pct") if isinstance(setup, dict) else None
+    if raw_ai_risk is not None and ai_risk is None:
+        return None, "INVALID_AI_RISK_PCT"
+
+    if ai_risk is not None:
+        risk_pct = max(min(0.1, ceiling), min(ai_risk, ceiling))
+        if quality:
+            risk_tier = f"Quality {quality} ({risk_pct:.2f}%)" if abs(risk_pct * 10 - round(risk_pct * 10)) > 1e-6 else f"Quality {quality} ({risk_pct:.1f}%)"
+
+    # Grade-bound caps (never raise a lower requested value).
+    if quality == "B":
+        raw_b_cap = dyn_cfg.get("grade_b_max_risk_pct")
+        if raw_b_cap is not None or strict_mode:
+            b_cap = _parse_positive_pct(1.0 if raw_b_cap is None else raw_b_cap)
+            if b_cap is None:
+                raise ValueError("Invalid grade_b_max_risk_pct")
+            risk_pct = min(risk_pct, b_cap, ceiling)
+            if ai_risk is not None:
+                risk_tier = f"Quality B ({risk_pct:.2f}%)" if abs(risk_pct * 10 - round(risk_pct * 10)) > 1e-6 else f"Quality B ({risk_pct:.1f}%)"
+    elif quality == "A":
+        raw_a_cap = dyn_cfg.get("grade_a_max_risk_pct")
+        if exp_cfg.get("tier_a_110_enabled", False):
+            exp_cap = _parse_positive_pct(exp_cfg.get("tier_a_110_risk_pct", 1.10))
+            if exp_cap is None:
+                raise ValueError("Invalid experiments.tier_a_110_risk_pct")
+            # P3 selective A-tier cap: never exceeds global 1.5% and never raises a lower AI request.
+            risk_pct = min(risk_pct, exp_cap, ceiling, 1.5)
+        elif raw_a_cap is not None:
+            a_cap = _parse_positive_pct(raw_a_cap)
+            if a_cap is None:
+                raise ValueError("Invalid grade_a_max_risk_pct")
+            risk_pct = min(risk_pct, a_cap, ceiling)
+        if ai_risk is not None:
+            risk_tier = f"Quality A ({risk_pct:.2f}%)" if abs(risk_pct * 10 - round(risk_pct * 10)) > 1e-6 else f"Quality A ({risk_pct:.1f}%)"
+    elif quality == "C":
+        c_cap = _parse_positive_pct(ai_oa.get("min_risk_pct", 0.8)) or min(0.8, ceiling)
+        risk_pct = min(risk_pct, c_cap, ceiling)
+    elif strict_mode and ai_risk is None and setup and setup.get("ai_filter", {}).get("enabled"):
+        # Fail closed when an enabled AI approval arrived without explicit risk_pct.
+        return None, "MISSING_AI_RISK_PCT"
+
+    return risk_pct, risk_tier
+
+
+def compute_risk_limits(
+    config: dict,
+    setup: Optional[dict],
+    equity: float,
+    *,
+    available_budget_usc: Optional[float] = None,
+) -> dict:
+    """Computes unified per-trade risk cap and target shared by live, broker, shadow, and replay."""
+    dyn_cfg = (config or {}).get("dynamic_lot_sizing") or {}
+    hard_cap = dynamic_risk_cap(config, dyn_cfg)
+    if available_budget_usc is not None:
+        if not math.isfinite(available_budget_usc):
+            return {"ok": False, "code": "RISK_BUDGET_UNAVAILABLE", "reason": "Sisa anggaran risiko belum tersedia"}
+        if available_budget_usc <= 0:
+            return {
+                "ok": False,
+                "code": "RISK_BUDGET_EXHAUSTED",
+                "reason": "Sisa anggaran risiko telah habis",
+                "available_budget_usc": available_budget_usc,
+            }
+        hard_cap = min(hard_cap, available_budget_usc)
+
+    risk_pct, risk_tier_or_code = resolve_risk_cap_pct(config, setup)
+    if risk_pct is None:
+        reasons = {
+            "QUALITY_C_REJECTED": "Kualitas setup C ditolak oleh kebijakan risiko",
+            "INVALID_AI_RISK_PCT": "Nilai risk_pct AI tidak valid atau non-finite",
+            "MISSING_AI_RISK_PCT": "Persetujuan AI tidak menyertakan risk_pct wajib",
+        }
+        return {
+            "ok": False,
+            "code": risk_tier_or_code,
+            "reason": reasons.get(risk_tier_or_code, risk_tier_or_code),
+            "hard_cap_usc": hard_cap,
+            "available_budget_usc": available_budget_usc,
+        }
+
+    raw_min = dyn_cfg.get("min_risk_usc")
+    min_risk = float(10.0 if raw_min is None else raw_min)
+    eq = float(equity)
+    if not all(math.isfinite(v) and v > 0 for v in (risk_pct, min_risk, eq)):
+        raise ValueError("Invalid equity or dynamic risk configuration")
+    target_risk = min(hard_cap, max(min_risk, eq * risk_pct / 100))
+    if dyn_cfg.get("hard_risk_pct_cap"):
+        pct_cap = equity_risk_cap(dyn_cfg, eq, risk_pct)
+        target_risk = min(target_risk, pct_cap)
+        hard_cap = target_risk
+    return {
+        "ok": True,
+        "risk_pct": risk_pct,
+        "risk_tier": risk_tier_or_code,
+        "target_risk_usc": target_risk,
+        "hard_cap_usc": hard_cap,
+        "available_budget_usc": available_budget_usc,
+    }
+
+
 def size_dynamic_volume(config, setup, equity, info, net_loss, *, available_budget_usc=None, max_volume=None):
     """Size against a broker lot grid and a linear net loss quote at a valid lot.
 
@@ -68,45 +204,23 @@ def size_dynamic_volume(config, setup, equity, info, net_loss, *, available_budg
     Updates setup["lot_sizing"] with the projected risk or reason for skipping.
     """
     details = {}
-    setup_context = setup if setup else None
+    setup_context = {k: v for k, v in setup.items() if k != "lot_sizing"} if isinstance(setup, dict) else None
     if isinstance(setup, dict):
         setup["lot_sizing"] = details
 
     dyn_cfg = config.get("dynamic_lot_sizing", {})
     try:
-        hard_cap = dynamic_risk_cap(config, dyn_cfg)
-        if available_budget_usc is not None:
-            if not math.isfinite(available_budget_usc):
-                details.update(code="RISK_BUDGET_UNAVAILABLE", reason="Sisa anggaran risiko belum tersedia")
-                return 0.0
-            if available_budget_usc <= 0:
-                details.update(code="RISK_BUDGET_EXHAUSTED", reason="Sisa anggaran risiko telah habis",
-                               available_budget_usc=available_budget_usc)
-                return 0.0
-            hard_cap = min(hard_cap, available_budget_usc)
-        risk_pct, risk_tier = determine_risk_tier(setup_context, dyn_cfg)
-        raw_ai_risk = setup.get("ai_risk_pct") if isinstance(setup, dict) else None
-        ai_risk = None
-        if raw_ai_risk is not None and not isinstance(raw_ai_risk, bool):
-            try:
-                ai_risk = float(raw_ai_risk)
-            except (TypeError, ValueError):
-                pass
-        if ai_risk is not None and math.isfinite(ai_risk) and ai_risk > 0:
-            cap_pct = float(dyn_cfg.get("risk_pct", 2.0))
-            risk_pct = max(min(0.1, cap_pct), min(ai_risk, cap_pct))
-            if setup.get("quality"):
-                risk_tier = f"Quality {setup['quality']} ({risk_pct:.1f}%)"
+        limits = compute_risk_limits(config, setup_context, equity, available_budget_usc=available_budget_usc)
+        if not limits["ok"]:
+            details.update({k: v for k, v in limits.items() if k != "ok"})
+            return 0.0
+        risk_pct = limits["risk_pct"]
+        risk_tier = limits["risk_tier"]
+        target_risk = limits["target_risk_usc"]
+        hard_cap = limits["hard_cap_usc"]
+        ai_risk = _parse_positive_pct(setup.get("ai_risk_pct")) if isinstance(setup, dict) else None
+        if ai_risk is not None:
             details["ai_risk_pct"] = ai_risk
-
-        raw_min = dyn_cfg.get("min_risk_usc")
-        min_risk = float(10.0 if raw_min is None else raw_min)
-        if not all(math.isfinite(v) and v > 0 for v in (risk_pct, min_risk, equity)):
-            raise ValueError("Invalid equity or dynamic risk configuration")
-        target_risk = min(hard_cap, max(min_risk, equity * risk_pct / 100))
-        if dyn_cfg.get("hard_risk_pct_cap"):
-            target_risk = min(target_risk, equity_risk_cap(dyn_cfg, equity, risk_pct))
-            hard_cap = target_risk
         details.update(risk_pct=risk_pct, target_risk_usc=target_risk, hard_cap_usc=hard_cap,
                        available_budget_usc=available_budget_usc)
         if isinstance(setup, dict):

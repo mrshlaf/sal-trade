@@ -170,3 +170,111 @@ export function parseActivePositions(text) {
 
   return [...latestByTicket.values()].sort((a, b) => b.date - a.date);
 }
+
+const NON_FINAL_DECISIONS = new Set(['AI_PENDING', 'AI_RETRY_PENDING', 'ORDER_RETRY_PENDING']);
+const PENDING_DECISIONS = new Set(['AI_PENDING', 'AI_RETRY_PENDING', 'ORDER_RETRY_PENDING', 'ORDER_PENDING']);
+const POST_TECH_DECISIONS = new Set([
+  'SKIPPED_EXPOSURE', 'SKIPPED_CLUSTER', 'SKIPPED_LOT',
+  'REJECTED_RISK', 'REJECTED_PREFLIGHT', 'FAILED', 'EXECUTED', 'AUTO_DISABLED',
+]);
+
+function isDataWaitRow(row) {
+  if (row.decision !== 'CANDLE_EXPIRED') return false;
+  const kind = (row.event_kind || '').toLowerCase();
+  if (kind === 'feed_wait') return true;
+  if (kind === 'order_expiry' || kind === 'retest_expiry' || kind === 'final') return false;
+  const stage = (row.stage || '').toLowerCase();
+  const reason = (row.reason || '').toLowerCase();
+  if (stage === 'retest' || stage === 'order' || stage === 'broker' || reason.includes('retest')) return false;
+  return stage === '' || stage === 'preflight';
+}
+
+function effectiveReason(row) {
+  const code = (row.reason_code || '').trim();
+  if (POST_TECH_DECISIONS.has(row.decision) && (!code || code === 'SETUP_READY')) return row.decision;
+  return code || (row.reason || '').trim() || row.decision;
+}
+
+export function summarizeDecisions(text) {
+  if (!text || !text.trim()) {
+    return { recordedIds: 0, finalCount: 0, dataWaitOnly: 0, unresolvedPending: 0, executed: 0, reasons: {}, runnerEvents: 0 };
+  }
+  const grouped = new Map();
+  let columns;
+  let seq = 0;
+  let runnerEvents = 0;
+
+  readCsv(text, (row) => {
+    if (!columns) {
+      columns = new Map(row.map((column, index) => [column.trim().toLowerCase(), index]));
+      return;
+    }
+    if (!columns.has('decision')) return;
+    const get = (column) => (columns.has(column) ? (row[columns.get(column)] || '').trim() : '');
+    const decision = get('decision');
+    if (!decision) return;
+    const item = {
+      decision,
+      reason: get('reason'),
+      reason_code: get('reason_code'),
+      stage: get('stage'),
+      event_kind: get('event_kind'),
+      stamp: Date.parse(get('timestamp').replace(/ UTC$/, 'Z')) || 0,
+      seq: seq++,
+    };
+    const key = get('decision_id') || ((get('symbol') && (get('time') || get('candle_time')))
+      ? `${get('symbol')}|${get('timeframe')}|${get('time') || get('candle_time')}`
+      : '');
+    if (!key) {
+      runnerEvents += 1;
+      return;
+    }
+    if (!grouped.has(key)) grouped.set(key, []);
+    grouped.get(key).push(item);
+  });
+
+  let finalCount = 0;
+  let dataWaitOnly = 0;
+  let unresolvedPending = 0;
+  let executed = 0;
+  const reasons = {};
+
+  for (const events of grouped.values()) {
+    events.sort((a, b) => (a.stamp - b.stamp) || (a.seq - b.seq));
+    const finals = events.filter((e) => !NON_FINAL_DECISIONS.has(e.decision) && !isDataWaitRow(e));
+    if (finals.length) {
+      const execs = finals.filter((e) => e.decision === 'EXECUTED');
+      const chosen = execs.length ? execs.at(-1) : finals.at(-1);
+      finalCount += 1;
+      if (chosen.decision === 'EXECUTED') executed += 1;
+      else if (PENDING_DECISIONS.has(chosen.decision)) unresolvedPending += 1;
+      else {
+        const key = effectiveReason(chosen);
+        reasons[key] = (reasons[key] || 0) + 1;
+      }
+      continue;
+    }
+    const nonWait = events.filter((e) => !isDataWaitRow(e));
+    if (nonWait.length) {
+      const chosen = nonWait.at(-1);
+      if (PENDING_DECISIONS.has(chosen.decision)) unresolvedPending += 1;
+      else {
+        const key = effectiveReason(chosen);
+        reasons[key] = (reasons[key] || 0) + 1;
+      }
+    } else {
+      dataWaitOnly += 1;
+      reasons.CANDLE_EXPIRED = (reasons.CANDLE_EXPIRED || 0) + 1;
+    }
+  }
+
+  return {
+    recordedIds: grouped.size,
+    finalCount,
+    dataWaitOnly,
+    unresolvedPending,
+    executed,
+    reasons,
+    runnerEvents,
+  };
+}

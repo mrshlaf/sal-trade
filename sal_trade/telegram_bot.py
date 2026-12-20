@@ -597,7 +597,8 @@ def handle_status_command(bot: TelegramBot):
         from sal_trade.ai_filter import get_daily_ai_budget_status
         ai_b = get_daily_ai_budget_status(cfg)
         if ai_b.get("max_daily_cost_idr", 0.0) > 0:
-            ai_budget_line = f"• *Biaya AI Hari Ini*: `Rp {ai_b['cost_idr']:.2f} / Rp {ai_b['max_daily_cost_idr']:.0f}` (`{ai_b['count']}` call)\n"
+            ai_day = ai_b.get("budget_day_utc") or ai_b.get("day") or "UTC"
+            ai_budget_line = f"• *Biaya AI ({ai_day} UTC)*: `Rp {ai_b['cost_idr']:.2f} / Rp {ai_b['max_daily_cost_idr']:.0f}` (`{ai_b['count']}` call)\n"
     except Exception:
         ai_budget_line = ""
 
@@ -804,10 +805,15 @@ def handle_audit_command(bot: TelegramBot):
     else:
         lines = [
             "🧭 Keputusan Entry Tercatat",
-            f"{report['recorded_candles']} candle · {report['pending']} menunggu",
+            (
+                f"{report['recorded_candles']} ID · "
+                f"{report.get('final_count', report['recorded_candles'])} final · "
+                f"{report.get('data_wait_only', 0)} tunggu data · "
+                f"{report.get('unresolved_pending', report['pending'])} pending"
+            ),
         ]
         lines.extend(f"• {reason} · {count} candle" for reason, count in report["reasons"].most_common(5))
-        lines.extend(f"• {reason} · {count} catatan tanpa waktu candle"
+        lines.extend(f"• {reason} · {count} catatan operasional"
                      for reason, count in report["runner_events"].most_common(5))
         bot.send_message("\n".join(lines), parse_mode=None)
     _send_signal_attachments(bot)
@@ -1274,7 +1280,7 @@ def handle_daily_profit_command(bot: TelegramBot):
         f"  └ Floating     : `{floating_usc:+.2f} USC`\n"
         f"• *Puncak Hari*  : `+{peak_usc:.2f} USC`\n"
         f"• *Profit Lock*  : {lock_txt}\n"
-        f"• *Biaya AI*     : `Rp {float(ai_b.get('cost_idr') or 0.0):.2f} / Rp {max_cost:.0f}` (`{int(ai_b.get('count') or 0)}` call)\n"
+        f"• *Biaya AI ({ai_b.get('budget_day_utc') or ai_b.get('day') or 'UTC'} UTC)*: `Rp {float(ai_b.get('cost_idr') or 0.0):.2f} / Rp {max_cost:.0f}` (`{int(ai_b.get('count') or 0)}` call)\n"
         f"• *Tercatat di*  : `sal_trade/daily_profit_log.csv`\n"
         f"{SEPARATOR}\n"
         f"📆 *Riwayat Terakhir ({len(history)} hari)*:\n"

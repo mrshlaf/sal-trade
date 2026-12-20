@@ -59,13 +59,22 @@ CONTEXT_COLUMNS = [
     "confluence_score_pct", "aligned_count", "opposing_count", "htf_bias", "market_session", "hour_utc",
     "weekday", "open_positions", "available_budget_usc", "minutes_since_symbol_loss",
 ]
-FEATURE_COLUMNS = META_COLUMNS + PLAN_COLUMNS + TRIGGER_COLUMNS + TF_COLUMNS + CONTEXT_COLUMNS
+RESEARCH_META_COLUMNS = [
+    "decision_id", "ai_status", "ai_model", "ai_prompt_version", "ai_confidence", "ai_quality",
+    "ai_reason", "ai_total_tokens", "ai_cost_idr", "ai_risk_pct",
+    "pre_ai_sl_atr", "pre_ai_tp_rr", "post_ai_sl_atr", "post_ai_tp_rr",
+    "risk_cap_usc", "projected_risk_usc", "actual_risk_usc",
+    "cluster_snapshot", "fill_time_utc", "signal_age_sec",
+]
+FEATURE_COLUMNS = META_COLUMNS + PLAN_COLUMNS + TRIGGER_COLUMNS + TF_COLUMNS + CONTEXT_COLUMNS + RESEARCH_META_COLUMNS
 OUTCOME_COLUMNS = [
     "signal_id", "symbol", "direction", "setup_name", "decision", "reason", "candle_time",
     "horizon_min", "bars", "first_hit", "minutes_to_hit", "mfe_r", "mae_r", "close_r", "outcome_r",
     # v3.2.4: outcome at a fixed checkpoint (default 60 min) so results stay comparable
     # when horizon_minutes is longer; entry_quote = executable entry (ask for BUY).
     "checkpoint_min", "first_hit_cp", "outcome_r_cp", "entry_quote",
+    # P1.2: explicit completeness, tie ordering and gap-adjusted barrier tracking.
+    "expected_bars", "coverage_pct", "outcome_status", "complete", "tie_rule", "gap_hit",
 ]
 
 
@@ -249,11 +258,11 @@ class SignalRecorder:
     def record(self, *, symbol: str, direction: str, setup_name: str, candle_time, decision: str,
                reason: str = "", features: Optional[Dict[str, Any]] = None, ticket=None, lot=None,
                version: str = "", context: Optional[Dict[str, Any]] = None, bar_minutes: int = 1) -> Optional[str]:
-        """Writes one feature row (deduplicated per symbol+candle+direction) and queues
+        """Writes one feature row (deduplicated per symbol+candle+direction+decision) and queues
         its shadow outcome. Returns the signal_id, or None when skipped."""
         if not features:
             return None
-        key = f"{candle_time}|{direction}"
+        key = f"{candle_time}|{direction}|{decision}"
         if self._seen.get(symbol) == key and decision not in ("EXECUTED",):
             return None
         self._seen[symbol] = key
@@ -333,26 +342,38 @@ class SignalRecorder:
 
 
 def _barrier(bars, sign, entry, stop, target, risk, ask_offset, start):
-    """First barrier touch on a bar sequence. Returns (first_hit, minutes_to_hit, mfe, mae)."""
-    first_hit, minutes_to_hit = "NONE", ""
+    """First barrier touch on a bar sequence with gap handling and STOP_FIRST ties."""
+    first_hit, minutes_to_hit, gap_hit = "NONE", "", ""
+    hit_price = None
     mfe = mae = 0.0
     for _, bar in bars.iterrows():
+        opened = float(bar.get("open", bar["high"])) + ask_offset if "open" in bar.index else None
         hi, lo = float(bar["high"]) + ask_offset, float(bar["low"]) + ask_offset
         favourable = (hi - entry) if sign > 0 else (entry - lo)
         adverse = (lo - entry) if sign > 0 else (entry - hi)
         mfe = max(mfe, favourable / risk)
         mae = min(mae, adverse / risk)
+        when = pd.Timestamp(bar["date"])
+        when = when.tz_localize("UTC") if when.tzinfo is None else when.tz_convert("UTC")
+        if opened is not None and math.isfinite(opened):
+            stop_gap = (opened <= stop) if sign > 0 else (opened >= stop)
+            target_gap = (opened >= target) if sign > 0 else (opened <= target)
+            if stop_gap or target_gap:
+                first_hit = "STOP" if stop_gap else "TARGET"
+                gap_hit = "STOP_GAP" if stop_gap else "TARGET_GAP"
+                hit_price = opened
+                minutes_to_hit = round((when - start).total_seconds() / 60 + 1, 1)
+                break
         stop_hit = lo <= stop if sign > 0 else hi >= stop
         target_hit = hi >= target if sign > 0 else lo <= target
         if stop_hit or target_hit:
             first_hit = "STOP" if stop_hit else "TARGET"   # stop wins ties (as replay)
-            when = pd.Timestamp(bar["date"])
-            when = when.tz_localize("UTC") if when.tzinfo is None else when.tz_convert("UTC")
+            hit_price = stop if stop_hit else target
             # Each source timestamp is the open of an M1 candle. Count its close
             # relative to the actual entry, independent of the signal timeframe.
             minutes_to_hit = round((when - start).total_seconds() / 60 + 1, 1)
             break
-    return first_hit, minutes_to_hit, mfe, mae
+    return first_hit, minutes_to_hit, mfe, mae, gap_hit, hit_price
 
 
 def shadow_outcome(item: Dict[str, Any], bars: Optional[pd.DataFrame], horizon_min: int,
@@ -360,8 +381,8 @@ def shadow_outcome(item: Dict[str, Any], bars: Optional[pd.DataFrame], horizon_m
     """Barrier outcome of a hypothetical entry at the signal close (pure function).
 
     Quotes follow the live order: BUY enters at ask (bid close + spread) and exits on
-    bid; SELL enters at bid and exits on ask (bid + spread). The outcome is reported
-    for the full horizon and, separately, for the first `checkpoint_min` candles.
+    bid; SELL enters at bid and exits on ask (bid + spread). Reports horizon completeness
+    explicitly so short/session-truncated windows are never mistaken for resolved NONEs.
     """
     if bars is None or len(bars) == 0:
         return None
@@ -383,26 +404,47 @@ def shadow_outcome(item: Dict[str, Any], bars: Optional[pd.DataFrame], horizon_m
     start = start.tz_localize("UTC") if start.tzinfo is None else start.tz_convert("UTC")
     start += pd.Timedelta(minutes=bar_min)
     target_r = abs(target - entry) / risk
+    expected_bars = max(1, int(horizon_min))
+    coverage_pct = round(min(100.0, 100.0 * len(bars) / expected_bars), 1)
 
     def summarize(frame):
-        hit, minutes, mfe, mae = _barrier(frame, sign, entry, stop, target, risk, ask_offset, start)
+        hit, minutes, mfe, mae, gap_hit, hit_price = _barrier(frame, sign, entry, stop, target, risk, ask_offset, start)
         close_r = sign * (float(frame["close"].iloc[-1]) + ask_offset - entry) / risk
-        return hit, minutes, mfe, mae, close_r, {"STOP": -1.0, "TARGET": target_r}.get(hit, close_r)
+        if hit in ("STOP", "TARGET") and hit_price is not None:
+            outcome_r = sign * (hit_price - entry) / risk if gap_hit else (-1.0 if hit == "STOP" else target_r)
+        else:
+            outcome_r = close_r
+        return hit, minutes, mfe, mae, close_r, outcome_r, gap_hit
 
-    first_hit, minutes_to_hit, mfe, mae, close_r, outcome_r = summarize(bars)
+    first_hit, minutes_to_hit, mfe, mae, close_r, outcome_r, gap_hit = summarize(bars)
+    end_ts = start + pd.Timedelta(minutes=expected_bars)
+    last_bar_ts = pd.to_datetime(bars["date"].iloc[-1], utc=True, errors="coerce")
+    if first_hit in ("STOP", "TARGET"):
+        outcome_status = "HIT_BEFORE_END"
+    elif len(bars) >= expected_bars:
+        outcome_status = "COMPLETE"
+    elif pd.notna(last_bar_ts) and (end_ts - last_bar_ts).total_seconds() >= 300.0:
+        outcome_status = "INCOMPLETE_SESSION_END"
+    else:
+        outcome_status = "INCOMPLETE_MISSING_DATA"
+    complete = outcome_status in ("HIT_BEFORE_END", "COMPLETE")
+
     cp_cutoff = start + pd.Timedelta(minutes=max(1, int(checkpoint_min)))
     bar_dates = pd.to_datetime(bars["date"], utc=True, errors="coerce")
     checkpoint = bars[bar_dates < cp_cutoff]
     if len(checkpoint) == 0:
         checkpoint = bars.iloc[:1]
-    hit_cp, _, _, _, _, outcome_cp = summarize(checkpoint)
+    hit_cp, _, _, _, _, outcome_cp, _ = summarize(checkpoint)
     return {"signal_id": item["signal_id"], "symbol": item["symbol"], "direction": item["direction"],
             "setup_name": item.get("setup_name", ""), "decision": item.get("decision", ""),
             "reason": item.get("reason", ""), "candle_time": item["candle_time"], "horizon_min": horizon_min,
             "bars": len(bars), "first_hit": first_hit, "minutes_to_hit": minutes_to_hit,
             "mfe_r": round(mfe, 3), "mae_r": round(mae, 3), "close_r": round(close_r, 3),
             "outcome_r": round(outcome_r, 3), "checkpoint_min": int(checkpoint_min),
-            "first_hit_cp": hit_cp, "outcome_r_cp": round(outcome_cp, 3), "entry_quote": round(entry, 6)}
+            "first_hit_cp": hit_cp, "outcome_r_cp": round(outcome_cp, 3), "entry_quote": round(entry, 6),
+            "expected_bars": expected_bars, "coverage_pct": coverage_pct,
+            "outcome_status": outcome_status, "complete": complete,
+            "tie_rule": "STOP_FIRST", "gap_hit": gap_hit}
 
 
 def get_entry_feature_by_ticket(ticket: int, features_path: Optional[str] = None) -> Dict[str, Any]:

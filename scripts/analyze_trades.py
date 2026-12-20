@@ -200,7 +200,8 @@ def load_signals(features_path, outcomes_path, since=None):
     features = pd.read_csv(features_path)
     outcomes = pd.read_csv(outcomes_path)
     keep_cols = [c for c in ("signal_id", "horizon_min", "first_hit", "minutes_to_hit", "mfe_r", "mae_r",
-                             "close_r", "outcome_r", "checkpoint_min", "first_hit_cp", "outcome_r_cp")
+                             "close_r", "outcome_r", "checkpoint_min", "first_hit_cp", "outcome_r_cp",
+                             "expected_bars", "coverage_pct", "outcome_status", "complete", "gap_hit")
                  if c in outcomes.columns]
     merged = features.merge(outcomes[keep_cols], on="signal_id", how="inner")
     if since and len(merged):
@@ -212,13 +213,20 @@ def load_signals(features_path, outcomes_path, since=None):
 
 def signal_report(signals, min_n=15):
     """Shadow-outcome report: decision/filter value and most informative features."""
+    incomplete_note = ""
+    if "complete" in signals.columns:
+        comp_mask = signals["complete"].astype(str).str.lower().isin(("true", "1", "yes"))
+        incomplete_count = int((~comp_mask).sum())
+        if incomplete_count:
+            incomplete_note = f"Note: {incomplete_count} incomplete/session-truncated outcomes excluded from complete metrics.\n\n"
+            signals = signals[comp_mask].copy()
     if "horizon_min" in signals.columns and signals["horizon_min"].notna().any():
         horizons = sorted({int(v) for v in pd.to_numeric(signals["horizon_min"], errors="coerce").dropna()})
         horizon_desc = "/".join(f"{h}-minute" for h in horizons)
     else:
         horizon_desc = "configured"
     out = [f"## Shadow analysis of all signals ({len(signals)} with outcomes)", "",
-           f"outcome_r = R of a hypothetical entry at the signal close: -1 if the stop is touched first, "
+           incomplete_note + f"outcome_r = R of a hypothetical entry at the signal close: -1 if the stop is touched first, "
            f"+target R if the target is first, else R at the {horizon_desc} horizon. A filter whose rejected "
            "signals have negative mean outcome_r saved money; positive means it blocked good trades.", ""]
 

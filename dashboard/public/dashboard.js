@@ -184,25 +184,29 @@ function renderLiveSummary(payload) {
     const pnlNode = el('live-daily-pnl');
     pnlNode.textContent = `${totalPnl >= 0 ? '🟢' : '🔴'} ${money.format(totalPnl)} USC`;
     pnlNode.className = `live-value ${tone(totalPnl)}`;
+    const riskDate = risk.budget_day_wib || risk.date || '';
     const lockText = (risk.profit_lock_floor_usc !== null && risk.profit_lock_floor_usc !== undefined)
       ? ` · 🔒 Lock +${number.format(risk.profit_lock_floor_usc)} USC`
       : '';
-    el('live-risk-sub').textContent = `Sisa kuota ${number.format(remaining)} USC · Realized ${money.format(realized)} | Float ${money.format(floating)}${lockText}`;
+    el('live-risk-sub').textContent = `${riskDate ? `${riskDate} WIB · ` : ''}Sisa kuota ${number.format(remaining)} USC · Realized ${money.format(realized)} | Float ${money.format(floating)}${lockText}`;
   }
 
   const maxCost = Number(cfg?.aiMaxDailyCostIdr ?? 500);
   const spentCost = Number(ai?.cost_idr ?? 0);
   const callCount = Number(ai?.count ?? 0);
+  const aiDay = ai?.day ? `${ai.day} UTC` : 'UTC';
   el('live-ai-cost').textContent = maxCost > 0
     ? `Rp ${number.format(spentCost)} / Rp ${number.format(maxCost)}`
     : `${callCount} panggilan`;
-  el('live-ai-sub').textContent = `${cfg?.aiModel || 'deepseek-v4.1-flash'} · ${callCount} call hari ini`;
+  el('live-ai-sub').textContent = `${cfg?.aiModel || 'deepseek-v4.1-flash'} · ${callCount} call (${aiDay})`;
 
   if (cfg) {
     const minConf = cfg.aiMinConfidence ? `${cfg.aiMinConfidence}%` : '—';
     const minRvol = cfg.minVolumeRatio !== null && cfg.minVolumeRatio !== undefined ? `${cfg.minVolumeRatio}x` : '—';
     const minTs = cfg.minTrendStrength !== null && cfg.minTrendStrength !== undefined ? `${cfg.minTrendStrength}` : '—';
-    el('live-filter-sub').textContent = `${(cfg.watchedSymbols || []).length} pair · Min Conf ${minConf} · RVOL ${minRvol} · TS ${minTs}`;
+    const dec = payload.decisionSummary;
+    const decNote = dec ? ` · ${dec.finalCount} final/${dec.dataWaitOnly} tunggu/${dec.unresolvedPending} pending` : '';
+    el('live-filter-sub').textContent = `${(cfg.watchedSymbols || []).length} pair · Min Conf ${minConf} · RVOL ${minRvol} · TS ${minTs}${decNote}`;
   }
 }
 

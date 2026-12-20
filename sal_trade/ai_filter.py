@@ -65,8 +65,15 @@ _POSITION_REVIEW_PROMPT = (
     '"changed":concise_Indonesian_under_12_words,"reason":concise_Indonesian_under_16_words}'
 )
 
+_M15_PROMPT_VERSION = "m15_v2"
+_RETEST_PROMPT_VERSION = "retest_v2"
+_LEGACY_PROMPT_VERSION = "legacy_v1"
+_POSITION_REVIEW_PROMPT_VERSION = "pos_review_v1"
+
 _BUDGET_LOCK = threading.Lock()
-_DAILY_CALL_STATE: Dict[str, Any] = {"day": None, "count": 0, "cost_idr": 0.0, "total_tokens": 0}
+_DAILY_CALL_STATE: Dict[str, Any] = {
+    "day": None, "count": 0, "cost_idr": 0.0, "total_tokens": 0, "buckets": {},
+}
 _MACRO_CACHE: Dict[tuple, tuple[float, Dict[str, Any]]] = {}
 CALL_BUDGET_PATH = Path(__file__).with_name("ai_call_budget.json")
 
@@ -84,6 +91,7 @@ def reset_daily_call_budget(*, clear_file: bool = False) -> None:
         _DAILY_CALL_STATE["count"] = 0
         _DAILY_CALL_STATE["cost_idr"] = 0.0
         _DAILY_CALL_STATE["total_tokens"] = 0
+        _DAILY_CALL_STATE["buckets"] = {}
         _MACRO_CACHE.clear()
         if clear_file and CALL_BUDGET_PATH.exists():
             CALL_BUDGET_PATH.unlink()
@@ -115,17 +123,28 @@ def _read_budget_state(today: str, *, persist: bool = False) -> Dict[str, Any]:
         except FileNotFoundError:
             state = {}
     if state.get("day") != today:
-        return {"day": today, "count": 0, "cost_idr": 0.0, "total_tokens": 0}
+        return {"day": today, "count": 0, "cost_idr": 0.0, "total_tokens": 0, "buckets": {}}
     count = state.get("count", 0)
     if type(count) is not int or count < 0:
         raise ValueError("Invalid AI call counter")
     cost_val = _finite_float(state.get("cost_idr", 0.0), 0.0) or 0.0
-    toks_val = int(_finite_float(state.get("total_tokens", 0), 0.0) or 0)
+    toks_val = int(_finite_float(state.get("total_tokens", 0.0), 0.0) or 0)
+    raw_buckets = state.get("buckets")
+    buckets: Dict[str, Dict[str, Any]] = {}
+    if isinstance(raw_buckets, dict):
+        for name, item in raw_buckets.items():
+            if not isinstance(item, dict):
+                continue
+            b_cnt = int(_finite_float(item.get("count", 0), 0.0) or 0)
+            b_cost = max(0.0, float(_finite_float(item.get("cost_idr", 0.0), 0.0) or 0.0))
+            b_toks = int(_finite_float(item.get("total_tokens", 0), 0.0) or 0)
+            buckets[str(name)] = {"count": max(0, b_cnt), "cost_idr": round(b_cost, 6), "total_tokens": max(0, b_toks)}
     return {
         "day": today,
         "count": count,
         "cost_idr": max(0.0, float(cost_val)),
         "total_tokens": max(0, toks_val),
+        "buckets": buckets,
     }
 
 
@@ -134,8 +153,11 @@ def _consume_daily_call_slot(
     *,
     persist: bool = False,
     max_daily_cost_idr: float = 0.0,
+    bucket: str = "entry",
+    bucket_max_cost_idr: float = 0.0,
+    bucket_max_calls: int = 0,
 ) -> bool:
-    if max_daily_calls <= 0 and max_daily_cost_idr <= 0:
+    if max_daily_calls <= 0 and max_daily_cost_idr <= 0 and bucket_max_cost_idr <= 0 and bucket_max_calls <= 0:
         return True
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     with _BUDGET_LOCK:
@@ -144,11 +166,20 @@ def _consume_daily_call_slot(
             return False
         if max_daily_cost_idr > 0 and state["cost_idr"] >= max_daily_cost_idr:
             return False
+        buckets = dict(state.get("buckets") or {})
+        b_cur = dict(buckets.get(bucket) or {"count": 0, "cost_idr": 0.0, "total_tokens": 0})
+        if bucket_max_calls > 0 and b_cur["count"] >= bucket_max_calls:
+            return False
+        if bucket_max_cost_idr > 0 and b_cur["cost_idr"] >= bucket_max_cost_idr:
+            return False
+        b_cur["count"] += 1
+        buckets[bucket] = b_cur
         next_state = {
             "day": today,
             "count": state["count"] + 1,
             "cost_idr": round(state["cost_idr"], 6),
             "total_tokens": state["total_tokens"],
+            "buckets": buckets,
         }
         if persist:
             atomic_json(CALL_BUDGET_PATH, next_state)
@@ -157,7 +188,7 @@ def _consume_daily_call_slot(
         return True
 
 
-def _record_ai_usage(usage: Dict[str, Any], *, persist: bool = False) -> None:
+def _record_ai_usage(usage: Dict[str, Any], *, persist: bool = False, bucket: str = "entry") -> None:
     if not isinstance(usage, dict) or not usage:
         return
     cost_delta = _extract_cost_idr(usage)
@@ -170,11 +201,17 @@ def _record_ai_usage(usage: Dict[str, Any], *, persist: bool = False) -> None:
             state = _read_budget_state(today, persist=persist)
         except (OSError, ValueError, AttributeError):
             return
+        buckets = dict(state.get("buckets") or {})
+        b_cur = dict(buckets.get(bucket) or {"count": 0, "cost_idr": 0.0, "total_tokens": 0})
+        b_cur["cost_idr"] = round(b_cur["cost_idr"] + cost_delta, 4)
+        b_cur["total_tokens"] = b_cur["total_tokens"] + max(0, tok_delta)
+        buckets[bucket] = b_cur
         next_state = {
             "day": today,
             "count": state["count"],
             "cost_idr": round(state["cost_idr"] + cost_delta, 4),
             "total_tokens": state["total_tokens"] + max(0, tok_delta),
+            "buckets": buckets,
         }
         if persist:
             try:
@@ -186,24 +223,26 @@ def _record_ai_usage(usage: Dict[str, Any], *, persist: bool = False) -> None:
 
 
 def get_daily_ai_budget_status(config: Optional[dict] = None, *, persist: bool = True) -> Dict[str, Any]:
-    """Returns today's AI call count and IDR cost spend vs configured caps."""
+    """Returns today's AI call count and IDR cost spend vs configured caps (UTC day)."""
     settings = openai_settings(config or {})
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     with _BUDGET_LOCK:
         try:
             state = _read_budget_state(today, persist=persist)
         except (OSError, ValueError, AttributeError):
-            state = {"day": today, "count": 0, "cost_idr": 0.0, "total_tokens": 0}
+            state = {"day": today, "count": 0, "cost_idr": 0.0, "total_tokens": 0, "buckets": {}}
     max_cost = float(settings.get("max_daily_cost_idr", 0.0) or 0.0)
     spent = round(float(state.get("cost_idr", 0.0) or 0.0), 2)
     return {
         "day": today,
+        "budget_day_utc": today,
         "count": int(state.get("count", 0) or 0),
         "max_daily_calls": int(settings.get("max_daily_calls", 0) or 0),
         "cost_idr": spent,
         "max_daily_cost_idr": max_cost,
         "remaining_cost_idr": round(max(0.0, max_cost - spent), 2) if max_cost > 0 else None,
         "total_tokens": int(state.get("total_tokens", 0) or 0),
+        "buckets": dict(state.get("buckets") or {}),
     }
 
 
@@ -397,6 +436,7 @@ def evaluate_ai_filter(
             int(settings["max_daily_calls"]),
             persist=requester is None,
             max_daily_cost_idr=float(settings.get("max_daily_cost_idr", 0.0) or 0.0),
+            bucket="entry",
         )
         budget_error = False
     except (OSError, ValueError, AttributeError):
@@ -430,6 +470,8 @@ def evaluate_ai_filter(
         "Content-Type": "application/json",
     }
     system_prompt = _RETEST_PROMPT if is_retest else (_M15_PROMPT if is_m15_setup else _SYSTEM_PROMPT)
+    prompt_version = _RETEST_PROMPT_VERSION if is_retest else (_M15_PROMPT_VERSION if is_m15_setup else _LEGACY_PROMPT_VERSION)
+    budget_day_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     payload = {
         "model": settings["model"],
         "temperature": 0.1,
@@ -458,7 +500,7 @@ def evaluate_ai_filter(
                 for k in ("prompt_tokens", "completion_tokens", "total_tokens", "cost_idr", "cost_milli_idr")
                 if isinstance(raw_usage.get(k), (int, float)) and not isinstance(raw_usage.get(k), bool)
             }
-            _record_ai_usage(usage_meta, persist=requester is None)
+            _record_ai_usage(usage_meta, persist=requester is None, bucket="entry")
         raw = _extract_decision_json(response)
 
         confidence = _finite_float(raw.get("confidence"), None)
@@ -489,19 +531,41 @@ def evaluate_ai_filter(
         reason = _redact_secret(raw_reason, api_key)
 
         if settings["allow_adaptive_sizing"] and approved:
+            dyn_cfg = cfg.get("dynamic_lot_sizing") if isinstance(cfg.get("dynamic_lot_sizing"), dict) else {}
+            exp_cfg = cfg.get("experiments") if isinstance(cfg.get("experiments"), dict) else {}
+            raw_risk = _finite_float(raw.get("risk_pct"), None)
+            raw_sl = _finite_float(raw.get("sl_atr_mult"), None)
+            raw_tp = _finite_float(raw.get("tp_rr"), None)
+            if require_explicit_meta:
+                if raw_risk is None or raw_risk <= 0 or raw_risk > 100.0:
+                    raise ValueError("AI setup approval requires an explicit finite risk_pct in (0, 100]")
+                if raw_sl is None or raw_sl <= 0:
+                    raise ValueError("AI setup approval requires an explicit finite sl_atr_mult > 0")
+                if raw_tp is None or raw_tp <= 0:
+                    raise ValueError("AI setup approval requires an explicit finite tp_rr > 0")
+            elif (raw.get("risk_pct") is not None and (raw_risk is None or raw_risk <= 0 or raw_risk > 100.0)):
+                raise ValueError("OpenAI risk_pct must be a finite number in (0, 100]")
+
             quality_cap = settings["max_risk_pct"]
             if quality == "B":
-                quality_cap = min(quality_cap, max(settings["min_risk_pct"], default_risk_pct))
+                b_cap = _finite_float(dyn_cfg.get("grade_b_max_risk_pct"), 1.0)
+                if b_cap is None or b_cap <= 0:
+                    b_cap = 1.0
+                quality_cap = min(quality_cap, b_cap)
+            elif quality == "A" and exp_cfg.get("tier_a_110_enabled", False):
+                exp_a_cap = _finite_float(exp_cfg.get("tier_a_110_risk_pct"), 1.10)
+                if exp_a_cap is not None and exp_a_cap > 0:
+                    quality_cap = min(quality_cap, exp_a_cap, 1.5)
             elif quality == "C":
                 quality_cap = settings["min_risk_pct"]
             risk_pct, r_applied = _clamp_or_default(
-                raw.get("risk_pct"), default_risk_pct, settings["min_risk_pct"], quality_cap
+                raw_risk, default_risk_pct, settings["min_risk_pct"], quality_cap
             )
             sl_atr_mult, s_applied = _clamp_or_default(
-                raw.get("sl_atr_mult"), default_sl_atr, settings["min_sl_atr_mult"], settings["max_sl_atr_mult"]
+                raw_sl, default_sl_atr, settings["min_sl_atr_mult"], settings["max_sl_atr_mult"]
             )
             tp_rr, t_applied = _clamp_or_default(
-                raw.get("tp_rr"), default_tp_rr, settings["min_tp_rr"], settings["max_tp_rr"]
+                raw_tp, default_tp_rr, settings["min_tp_rr"], settings["max_tp_rr"]
             )
             adaptive_applied = bool(r_applied or s_applied or t_applied)
         else:
@@ -513,6 +577,9 @@ def evaluate_ai_filter(
         result = {
             "enabled": True,
             "provider": "openai",
+            "model": settings["model"],
+            "prompt_version": prompt_version,
+            "budget_day_utc": budget_day_utc,
             "mode": "live",
             "approved": approved,
             "model_approved": approve_flag,
@@ -608,11 +675,17 @@ def evaluate_position_review(
             "reason_code": "AI_KEY_MISSING",
         }
 
+    rev_cfg = (cfg or {}).get("ai_position_review") or {}
+    rev_max_cost = _finite_float(rev_cfg.get("max_daily_cost_idr"), 0.0) or 0.0
+    rev_max_calls = int(_finite_float(rev_cfg.get("max_daily_calls"), 0.0) or 0)
     try:
         has_slot = _consume_daily_call_slot(
             int(settings["max_daily_calls"]),
             persist=requester is None,
             max_daily_cost_idr=float(settings.get("max_daily_cost_idr", 0.0) or 0.0),
+            bucket="position_review",
+            bucket_max_cost_idr=max(0.0, float(rev_max_cost)),
+            bucket_max_calls=max(0, rev_max_calls),
         )
     except (OSError, ValueError, AttributeError):
         has_slot = False
@@ -662,7 +735,7 @@ def evaluate_position_review(
                 for k in ("prompt_tokens", "completion_tokens", "total_tokens", "cost_idr", "cost_milli_idr")
                 if isinstance(raw_usage.get(k), (int, float)) and not isinstance(raw_usage.get(k), bool)
             }
-            _record_ai_usage(usage_meta, persist=requester is None)
+            _record_ai_usage(usage_meta, persist=requester is None, bucket="position_review")
         raw = _extract_decision_json(response)
         action_raw = str(raw.get("action") or "HOLD").strip().upper()
         if action_raw not in ("HOLD", "MOVE_BEP", "EXIT_NOW"):
@@ -678,6 +751,9 @@ def evaluate_position_review(
         return {
             "enabled": True,
             "status": "ok",
+            "model": settings["model"],
+            "prompt_version": _POSITION_REVIEW_PROMPT_VERSION,
+            "budget_day_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
             "action": action_raw,
             "aligned": aligned_raw,
             "confidence": confidence,

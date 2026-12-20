@@ -81,7 +81,12 @@ class ProtectionTests(unittest.TestCase):
     def test_disabled_protections_never_touch_mt5(self):
         with patch.object(protections, "closed_position_results", side_effect=AssertionError("history read")):
             status = protections.protection_status({"protections": {}}, [777888])
-        self.assertEqual(status, {"global_pause": None, "global_until": None, "paused_symbols": {}})
+        self.assertIsNone(status["global_pause"])
+        self.assertIsNone(status["global_until"])
+        self.assertEqual(status["paused_symbols"], {})
+        self.assertEqual(status["history_status"], "disabled")
+        self.assertTrue(status["data_reliable"])
+        self.assertFalse(status["history_unavailable"])
 
 
 class EngineProtectionWiringTests(unittest.TestCase):

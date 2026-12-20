@@ -8,8 +8,13 @@ import os
 import json
 import math
 import threading
-from sal_trade.position_sizing import determine_risk_tier as determine_risk_tier
-from sal_trade.position_sizing import dynamic_risk_cap, equity_risk_cap, size_dynamic_volume
+from sal_trade.position_sizing import (
+    compute_risk_limits,
+    determine_risk_tier as determine_risk_tier,
+    dynamic_risk_cap,
+    equity_risk_cap,
+    size_dynamic_volume,
+)
 from sal_trade.runtime import atomic_json, day_window, MT5DataError
 from sal_trade.trade_costs import estimate_trade_costs, estimate_net_outcomes, estimate_net_stop_loss
 from sal_trade.daily_baseline import BASELINE_PATH, account_scope, read_baseline
@@ -57,9 +62,17 @@ def load_risk_state(*, persist: bool = True) -> Dict[str, Any]:
         base_daily_loss, config_error = 100.0, str(error)
     default_state = {
         "date": today_str,
+        "budget_day_wib": today_str,
+        "daily_timezone": cfg.get("daily_timezone", "Asia/Jakarta"),
         "halted": False,
+        "block_new_entries": False,
+        "liquidation_required": False,
         "halt_reason": None,
         "halt_type": None,
+        "initial_halt_type": None,
+        "initial_halt_reason": None,
+        "halt_escalated": False,
+        "halt_escalated_at_utc": None,
         "trades_count": 0,
         "base_daily_loss_usc": base_daily_loss,
         "profit_buffer_usc": 0.0,
@@ -84,7 +97,7 @@ def load_risk_state(*, persist: bool = True) -> Dict[str, Any]:
         "profit_lock_triggered": False,
     }
     if config_error:
-        default_state.update(halted=True, halt_type="config_error", halt_reason=config_error)
+        default_state.update(halted=True, block_new_entries=True, halt_type="config_error", halt_reason=config_error)
 
     if os.path.exists(STATE_PATH):
         try:
@@ -94,18 +107,37 @@ def load_risk_state(*, persist: bool = True) -> Dict[str, Any]:
                     raise ValueError("Invalid risk state")
                 if data.get("halted") and not data.get("halt_type"):
                     data["halt_type"] = "manual"
+                if data.get("halted"):
+                    data.setdefault("block_new_entries", True)
+                    if data.get("halt_type") in ("daily_loss", "manual"):
+                        data["liquidation_required"] = True
                 if data.get("date") == today_str:
                     for k, v in default_state.items():
                         if k not in data:
                             data[k] = v
+                    data["budget_day_wib"] = today_str
+                    data["daily_timezone"] = cfg.get("daily_timezone", "Asia/Jakarta")
                     if config_error and not data.get("halted"):
-                        data.update(halted=True, halt_type="config_error", halt_reason=config_error)
+                        data.update(halted=True, block_new_entries=True, halt_type="config_error", halt_reason=config_error)
+                    if data.get("halted") and data.get("halt_type") in ("daily_loss", "manual"):
+                        data["liquidation_required"] = True
+                        data["block_new_entries"] = True
                     return data
-                if data.get("halted") and data.get("halt_type") not in ("daily_loss", "daily_profit_lock", "config_error"):
-                    default_state.update(halted=True, halt_type=data.get("halt_type", "manual"),
-                                         halt_reason=data.get("halt_reason"))
+                if data.get("halted") and data.get("halt_type") not in ("daily_loss", "daily_profit_lock", "config_error", "risk_breach"):
+                    is_manual = data.get("halt_type", "manual") == "manual"
+                    default_state.update(
+                        halted=True,
+                        block_new_entries=True,
+                        liquidation_required=bool(data.get("liquidation_required") or is_manual),
+                        halt_type=data.get("halt_type", "manual"),
+                        halt_reason=data.get("halt_reason"),
+                        initial_halt_type=data.get("initial_halt_type"),
+                        initial_halt_reason=data.get("initial_halt_reason"),
+                        halt_escalated=bool(data.get("halt_escalated", False)),
+                        halt_escalated_at_utc=data.get("halt_escalated_at_utc"),
+                    )
         except (ValueError, TypeError, OSError):
-            default_state.update(halted=True, halt_type="state_error",
+            default_state.update(halted=True, block_new_entries=True, halt_type="state_error",
                                  halt_reason="Risk state unreadable; manual recovery required")
 
     if persist:
@@ -261,9 +293,11 @@ def sync_risk_status() -> Dict[str, Any]:
         pnl_offset = float(state.get("realized_pnl_offset", 0.0) or 0.0)
         adj_realized = (raw_realized - pnl_offset) if isinstance(raw_realized, (int, float)) else None
         if (isinstance(adj_realized, (int, float)) and math.isfinite(adj_realized)
-                and adj_realized <= -base_daily_loss and not state.get("halted")):
-            state.update(halted=True, halt_type="daily_loss",
-                         halt_reason="Observed realized daily loss exhausted the limit; position PnL unavailable")
+                and adj_realized <= -base_daily_loss):
+            _escalate_daily_loss_halt(
+                state,
+                f"Observed realized daily loss exhausted the limit ({adj_realized:.2f} <= -{base_daily_loss:.2f} USC); position PnL unavailable",
+            )
         return _persist_status(state)
 
     recovery_enabled = cfg.get("intraday_flat_recovery", False)
@@ -410,8 +444,6 @@ def sync_risk_status() -> Dict[str, Any]:
     state["floating_pnl_usc"] = round(floating_pnl, 2)
     state["total_pnl_usc"] = total_pnl
     state["remaining_budget_usc"] = remaining_budget
-    state["available_entry_budget_usc"] = (round(max(0.0, remaining_budget - reserved_risk), 2)
-                                           if state["data_available"] else 0.0)
 
     # Circuit Breaker Evaluation
     # 1. Daily Profit Lock (ratcheting floor when intraday profit crosses configured tiers)
@@ -420,21 +452,110 @@ def sync_risk_status() -> Dict[str, Any]:
         basis_known=basis_known, data_available=state["data_available"],
     )
 
-    # 2. Daily Loss Limit (triggers when total_pnl <= -base_daily_loss)
+    # 2. Daily Loss Limit ALWAYS overrides profit_lock (and any non-manual halt).
     if total_pnl <= -base_daily_loss:
-        if not state.get("halted"):
-            state["halted"] = True
-            state["halt_type"] = "daily_loss"
-            state["halt_reason"] = (
-                f"Batas Rugi Harian ({base_daily_loss:.2f} USC) habis terpakai: "
-                f"Total PnL {total_pnl:.2f} USC (Realized: {realized_pnl:+.2f} USC, Floating: {floating_pnl:+.2f} USC)"
-            )
+        loss_reason = (
+            f"Batas Rugi Harian ({base_daily_loss:.2f} USC) habis terpakai: "
+            f"Total PnL {total_pnl:.2f} USC (Realized: {realized_pnl:+.2f} USC, Floating: {floating_pnl:+.2f} USC)"
+        )
+        triggered = _escalate_daily_loss_halt(state, loss_reason)
+        if triggered:
             try:
                 print(f"🛑 CIRCUIT BREAKER TRIGGERED: {state['halt_reason']}")
             except UnicodeEncodeError:
                 print(f"[CIRCUIT BREAKER TRIGGERED] {state['halt_reason']}")
 
+    # Maintain liquidation_required whenever halt_type is daily_loss or manual until reset/reconciled.
+    if state.get("halted"):
+        state["block_new_entries"] = True
+        if state.get("halt_type") in ("daily_loss", "manual"):
+            state["liquidation_required"] = True
+
+    state["available_entry_budget_usc"] = _compute_entry_room(
+        cfg, state, remaining_budget, total_pnl, reserved_risk,
+    )
+
     _maybe_log_daily_profit(cfg, state)
+    return _persist_status(state)
+
+
+def _escalate_daily_loss_halt(state: Dict[str, Any], reason: str) -> bool:
+    """Escalates to daily_loss liquidation regardless of prior profit-lock halt.
+
+    Preserves manual halt_type while ensuring liquidation_required stays True.
+    Returns True if state transitioned or escalated.
+    """
+    from datetime import datetime, timezone
+
+    prev_type = state.get("halt_type")
+    prev_reason = state.get("halt_reason")
+    if prev_type == "manual":
+        state["halted"] = True
+        state["block_new_entries"] = True
+        state["liquidation_required"] = True
+        return False
+    if prev_type == "daily_loss" and state.get("liquidation_required"):
+        state["halted"] = True
+        state["block_new_entries"] = True
+        return False
+
+    if prev_type and prev_type != "daily_loss":
+        if not state.get("initial_halt_type"):
+            state["initial_halt_type"] = prev_type
+            state["initial_halt_reason"] = prev_reason
+        state["halt_escalated"] = True
+        state["halt_escalated_at_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    elif not state.get("initial_halt_type"):
+        state["initial_halt_type"] = "daily_loss"
+        state["initial_halt_reason"] = reason
+
+    state["halted"] = True
+    state["block_new_entries"] = True
+    state["liquidation_required"] = True
+    state["halt_type"] = "daily_loss"
+    state["halt_reason"] = reason
+    return True
+
+
+def _compute_entry_room(
+    cfg: dict,
+    state: Dict[str, Any],
+    remaining_budget: float,
+    total_pnl: float,
+    reserved_risk: Optional[float],
+) -> float:
+    """Returns 0 whenever data is unreliable, entries are blocked, or bot is halted."""
+    if (not state.get("data_available")
+            or state.get("halted")
+            or state.get("block_new_entries")
+            or reserved_risk is None):
+        return 0.0
+    room = remaining_budget
+    lock_cfg = (cfg or {}).get("daily_profit_lock") or {}
+    floor = state.get("profit_lock_floor_usc")
+    if (lock_cfg.get("limit_entry_to_floor_room", False)
+            and isinstance(floor, (int, float))
+            and math.isfinite(floor)):
+        room = min(room, total_pnl - float(floor))
+    return round(max(0.0, room - float(reserved_risk)), 2)
+
+
+def halt_new_entries(reason: str, *, halt_type: str = "risk_breach") -> Dict[str, Any]:
+    """Blocks new entries without forcing liquidation (used on post-fill risk breach)."""
+    state = load_risk_state()
+    if state.get("halt_type") in ("manual", "daily_loss"):
+        return _persist_status(state)
+    state.update(
+        halted=True,
+        block_new_entries=True,
+        liquidation_required=False,
+        halt_type=halt_type,
+        halt_reason=reason,
+        available_entry_budget_usc=0.0,
+    )
+    if not state.get("initial_halt_type"):
+        state["initial_halt_type"] = halt_type
+        state["initial_halt_reason"] = reason
     return _persist_status(state)
 
 
@@ -504,12 +625,17 @@ def _apply_daily_profit_lock(
     if new_floor is not None and total_pnl <= new_floor:
         state["profit_lock_triggered"] = True
         if not state.get("halted"):
-            state["halted"] = True
-            state["halt_type"] = "daily_profit_lock"
-            state["halt_reason"] = (
+            reason = (
                 f"Kunci Profit Harian (+{new_floor:.2f} USC) tersentuh dari puncak +{peak:.2f} USC: "
                 f"Total PnL {total_pnl:+.2f} USC (Realized {realized_pnl:+.2f}, Float {floating_pnl:+.2f})"
             )
+            state["halted"] = True
+            state["block_new_entries"] = True
+            state["liquidation_required"] = False
+            state["halt_type"] = "daily_profit_lock"
+            state["halt_reason"] = reason
+            state["initial_halt_type"] = state.get("initial_halt_type") or "daily_profit_lock"
+            state["initial_halt_reason"] = state.get("initial_halt_reason") or reason
             try:
                 print(f"🎯 DAILY PROFIT LOCK TRIGGERED: {state['halt_reason']}")
             except UnicodeEncodeError:
@@ -587,9 +713,10 @@ def validate_order(symbol: str, direction: str, volume: float, entry: float, sl:
 
     if dynamic_cfg.get("hard_risk_pct_cap"):
         try:
-            pct = sizing.get("risk_pct") if isinstance(sizing, dict) else None
-            max_loss_per_trade = min(dynamic_risk_cap(cfg, dynamic_cfg),
-                                     equity_risk_cap(dynamic_cfg, acc.get("equity"), pct))
+            limits = compute_risk_limits(cfg, setup_info, acc.get("equity"))
+            if not limits["ok"]:
+                return False, limits["reason"], {}
+            max_loss_per_trade = limits["hard_cap_usc"]
         except (KeyError, ValueError, TypeError, OverflowError):
             return False, "Batas risiko ekuitas tidak valid", {}
 
@@ -638,6 +765,7 @@ def validate_order(symbol: str, direction: str, volume: float, entry: float, sl:
 
     risk_info = {
         "risk_usc": est_risk,
+        "risk_limit_usc": max_loss_per_trade,
         "risk_reward_ratio": actual_rr,
         "validated_entry_price": entry,
         "validated_volume": volume,
@@ -765,7 +893,17 @@ def reset_daily_risk(offset_loss: bool = False) -> Dict[str, Any]:
     excluded from the daily budget, giving a fresh base limit.
     """
     state = load_risk_state()
-    state.update(halted=False, halt_type=None, halt_reason=None)
+    state.update(
+        halted=False,
+        block_new_entries=False,
+        liquidation_required=False,
+        halt_type=None,
+        halt_reason=None,
+        initial_halt_type=None,
+        initial_halt_reason=None,
+        halt_escalated=False,
+        halt_escalated_at_utc=None,
+    )
     if offset_loss:
         state["daily_peak_pnl_usc"] = 0.0
         state["profit_lock_floor_usc"] = None
