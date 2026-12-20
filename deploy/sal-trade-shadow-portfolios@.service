@@ -8,4 +8,6 @@ Type=oneshot
 User=%i
 WorkingDirectory=/home/%i/.local/share/sal-trade-shadow/current
 ExecStart=/usr/bin/bash deploy/run-shadow-portfolios.sh
+Nice=10
+CPUQuota=80%
 UMask=0077

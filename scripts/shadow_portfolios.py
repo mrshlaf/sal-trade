@@ -314,6 +314,8 @@ def run_comparison(
     defs = portfolio_definitions(base_config)
     selected = portfolios or list(defs.keys())
     matrix: Dict[str, Dict[str, dict]] = {label: {} for label, _, _ in STRESS_CONDITIONS}
+    tf_cache: Dict[str, Any] = {}
+    setup_cache: Dict[tuple, Any] = {}
     for name in selected:
         if name not in defs:
             raise ValueError(f"Unknown shadow portfolio: {name}")
@@ -324,8 +326,9 @@ def run_comparison(
                 core_symbols=d["core_symbols"], extra_symbols=d["extra_symbols"],
                 h1_priority=d["h1_priority"], audusd_conditional=d["audusd_conditional"],
                 tier_a_110=d["tier_a_110"], cost_multiplier=mult, delay_bars=delay,
-                ai_decisions=ai_decisions,
+                ai_decisions=ai_decisions, tf_cache=tf_cache, setup_cache=setup_cache,
             )
+            print(f"[shadow_portfolios] done {name} ({label})", flush=True)
     ctrl_key = "control_strict" if "control_strict" in matrix["base_10x_0m"] else selected[0]
     gates = {
         name: evaluate_promotion_gates(
@@ -362,6 +365,22 @@ def _load_data_dir(data_dir: Path):
     return frames, specs
 
 
+class _SharedMT5Session:
+    """Keeps a single read-only MT5 IPC session open across multi-symbol export calls."""
+
+    def __init__(self, module):
+        self._mt5 = module
+
+    def initialize(self, *args, **kwargs):
+        return True
+
+    def shutdown(self):
+        return None
+
+    def __getattr__(self, name):
+        return getattr(self._mt5, name)
+
+
 def fetch_incremental_mt5_data(data_dir: Path, config: dict, *, days: int = 14) -> List[str]:
     """Read-only incremental closed-M1 export + spec refresh for all portfolio symbols."""
     import MetaTrader5 as mt5
@@ -371,41 +390,48 @@ def fetch_incremental_mt5_data(data_dir: Path, config: dict, *, days: int = 14) 
     data_dir.mkdir(parents=True, exist_ok=True)
     end = datetime.now(timezone.utc).replace(second=0, microsecond=0) - timedelta(minutes=1)
     fetched = []
-    for sym in PORTFOLIO_SYMBOLS:
-        out_csv = data_dir / f"candles_{sym}.csv"
-        spec_path = data_dir / f"spec_{sym}.json"
-        start = end - timedelta(days=days)
-        existing = None
-        if out_csv.exists() and out_csv.stat().st_size > 0:
+    if not mt5.initialize():
+        print("[shadow_portfolios] MT5 initialize failed; reusing cached data", flush=True)
+        return fetched
+    api = _SharedMT5Session(mt5)
+    try:
+        for sym in PORTFOLIO_SYMBOLS:
+            out_csv = data_dir / f"candles_{sym}.csv"
+            spec_path = data_dir / f"spec_{sym}.json"
+            start = end - timedelta(days=days)
+            existing = None
+            if out_csv.exists() and out_csv.stat().st_size > 0:
+                try:
+                    existing = pd.read_csv(out_csv)
+                    if not existing.empty and "date" in existing.columns:
+                        last_dt = pd.to_datetime(existing["date"], utc=True).max()
+                        if pd.notna(last_dt):
+                            start = max(start, (last_dt - timedelta(hours=2)).to_pydatetime())
+                except Exception:
+                    existing = None
+            tmp_csv = data_dir / f".tmp_{sym}.csv"
             try:
-                existing = pd.read_csv(out_csv)
-                if not existing.empty and "date" in existing.columns:
-                    last_dt = pd.to_datetime(existing["date"], utc=True).max()
-                    if pd.notna(last_dt):
-                        start = max(start, (last_dt - timedelta(hours=2)).to_pydatetime())
-            except Exception:
-                existing = None
-        tmp_csv = data_dir / f".tmp_{sym}.csv"
-        try:
-            if (end - start).total_seconds() >= 120:
-                export_candles(mt5, config, sym, "1m", start, end, tmp_csv)
-                new_df = pd.read_csv(tmp_csv)
-                if existing is not None and not existing.empty:
-                    merged = pd.concat([existing, new_df], ignore_index=True)
-                    merged = merged.drop_duplicates("date").sort_values("date").reset_index(drop=True)
-                else:
-                    merged = new_df.drop_duplicates("date").sort_values("date").reset_index(drop=True)
-                merged.to_csv(out_csv, index=False)
-            spec, _ = research_spec(mt5, config, sym)
-            spec["base_minutes"] = 1
-            spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
-            if out_csv.exists() and spec_path.exists():
-                fetched.append(sym)
-        except Exception as err:
-            print(f"[shadow_portfolios] skip {sym}: {type(err).__name__}: {err}", flush=True)
-        finally:
-            if tmp_csv.exists():
-                tmp_csv.unlink()
+                if (end - start).total_seconds() >= 120:
+                    export_candles(api, config, sym, "1m", start, end, tmp_csv)
+                    new_df = pd.read_csv(tmp_csv)
+                    if existing is not None and not existing.empty:
+                        merged = pd.concat([existing, new_df], ignore_index=True)
+                        merged = merged.drop_duplicates("date").sort_values("date").reset_index(drop=True)
+                    else:
+                        merged = new_df.drop_duplicates("date").sort_values("date").reset_index(drop=True)
+                    merged.to_csv(out_csv, index=False)
+                spec, _ = research_spec(api, config, sym)
+                spec["base_minutes"] = 1
+                spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+                if out_csv.exists() and spec_path.exists():
+                    fetched.append(sym)
+            except Exception as err:
+                print(f"[shadow_portfolios] skip {sym}: {type(err).__name__}: {err}", flush=True)
+            finally:
+                if tmp_csv.exists():
+                    tmp_csv.unlink()
+    finally:
+        mt5.shutdown()
     return fetched
 
 

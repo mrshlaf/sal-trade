@@ -798,6 +798,8 @@ def replay_portfolio(
     cost_multiplier: float = 1.0,
     delay_bars: int = 0,
     ai_decisions: dict = None,
+    tf_cache: dict = None,
+    setup_cache: dict = None,
 ):
     """Causal shared-portfolio replay across multiple symbols with live exposure & risk rules.
 
@@ -845,17 +847,27 @@ def replay_portfolio(
             base_minutes = spec.base_minutes
         elif spec.base_minutes != base_minutes:
             raise ValueError("All symbols in replay_portfolio must share the same base_minutes")
-        df = validate_candles(symbol_frames[sym], spec.base_minutes)
-        c_tfs = closed_timeframes(df, df["date"].iloc[-1] + pd.Timedelta(minutes=spec.base_minutes),
-                                  spec.base_minutes, max_history=None)
+        cached = tf_cache.get(sym) if tf_cache is not None else None
+        if cached is not None:
+            df, c_tfs, closes_map, b_idx, dates_list = cached
+        else:
+            df = validate_candles(symbol_frames[sym], spec.base_minutes)
+            c_tfs = closed_timeframes(df, df["date"].iloc[-1] + pd.Timedelta(minutes=spec.base_minutes),
+                                      spec.base_minutes, max_history=None)
+            closes_map = {
+                tf: (frame["date"] + pd.Timedelta(minutes=TF_MINUTES[tf])).to_numpy(dtype="datetime64[ns]")
+                for tf, frame in c_tfs.items()
+            }
+            records = df.to_dict("records")
+            dates_list = df["date"].tolist()
+            b_idx = {ts: records[idx] for idx, ts in enumerate(dates_list)}
+            if tf_cache is not None:
+                tf_cache[sym] = (df, c_tfs, closes_map, b_idx, dates_list)
         validated[sym] = df
         complete_tfs[sym] = c_tfs
-        tf_close_ns[sym] = {
-            tf: (frame["date"] + pd.Timedelta(minutes=TF_MINUTES[tf])).to_numpy(dtype="datetime64[ns]")
-            for tf, frame in c_tfs.items()
-        }
-        bar_index[sym] = {ts: idx for idx, ts in enumerate(df["date"])}
-        all_times.update(df["date"].tolist())
+        tf_close_ns[sym] = closes_map
+        bar_index[sym] = b_idx
+        all_times.update(dates_list)
         sym_costs = estimate_trade_costs(cfg, sym, spec.volume)
         costs_by_sym[sym] = sym_costs
 
@@ -923,8 +935,9 @@ def replay_portfolio(
         rejected[code] = rejected.get(code, 0) + 1
 
     def bar_spread(row, spec):
-        raw = float(row["spread"]) if "spread" in row.index and pd.notna(row["spread"]) else spec.spread_price
-        return max(0.0, raw) * cost_multiplier
+        raw = row.get("spread") if isinstance(row, dict) else (row["spread"] if "spread" in row.index else None)
+        val = float(raw) if raw is not None and pd.notna(raw) else spec.spread_price
+        return max(0.0, val) * cost_multiplier
 
     def pos_pnl_at(pos, price):
         spec = specs[pos["symbol"]]
@@ -1102,10 +1115,9 @@ def replay_portfolio(
         any_core_active = False
         rows_now = {}
         for sym in ordered_symbols:
-            idx = bar_index[sym].get(opened)
-            if idx is None:
+            row = bar_index[sym].get(opened)
+            if row is None:
                 continue
-            row = validated[sym].iloc[idx]
             rows_now[sym] = row
             active_sym_hour_set.add((sym, hour_bucket))
             if sym in core_set:
@@ -1166,28 +1178,38 @@ def replay_portfolio(
                     if bar_close + np.timedelta64(15, "m") <= cutoff or last_signal_candle.get(sym) == bar_close:
                         continue
                     last_signal_candle[sym] = bar_close
-                    history = complete_tfs[sym]["15m"].iloc[max(0, sig_end - 250):sig_end]
-                    if len(history) < 55:
-                        continue
-                    h1_frame = None
-                    if "1h" in complete_tfs[sym]:
-                        h1_end = int(np.searchsorted(tf_close_ns[sym]["1h"], cutoff, side="right"))
-                        h1_frame = complete_tfs[sym]["1h"].iloc[max(0, h1_end - 220):h1_end]
-                    matrix = {"1h": h1_frame} if h1_frame is not None else {}
                     spec = specs[sym]
                     spread = bar_spread(rows_now[sym], spec)
-                    setup = strategy.evaluate_quant_trend_setup(
-                        sym, history, spread_price=spread, digits=spec.digits,
-                        multi_tf_dfs=matrix, config=cfg, query_broker=False, run_ai_filter=False, as_of=opened,
-                    )
-                    if not setup.get("has_setup"):
-                        continue
-                    candle_iso = str(history["date"].iloc[-1])
+                    cache_key = (sym, str(bar_close), round(spread, 10)) if setup_cache is not None else None
+                    cached_eval = setup_cache.get(cache_key) if cache_key is not None else None
+                    if cached_eval is not None:
+                        setup, candle_iso, h1_ok = cached_eval
+                        if not setup.get("has_setup"):
+                            continue
+                        setup = dict(setup)
+                    else:
+                        history = complete_tfs[sym]["15m"].iloc[max(0, sig_end - 250):sig_end]
+                        if len(history) < 55:
+                            continue
+                        h1_frame = None
+                        if "1h" in complete_tfs[sym]:
+                            h1_end = int(np.searchsorted(tf_close_ns[sym]["1h"], cutoff, side="right"))
+                            h1_frame = complete_tfs[sym]["1h"].iloc[max(0, h1_end - 220):h1_end]
+                        matrix = {"1h": h1_frame} if h1_frame is not None else {}
+                        setup = strategy.evaluate_quant_trend_setup(
+                            sym, history, spread_price=spread, digits=spec.digits,
+                            multi_tf_dfs=matrix, config=cfg, query_broker=False, run_ai_filter=False, as_of=opened,
+                        )
+                        candle_iso = str(history["date"].iloc[-1])
+                        h1_ok = _h1_aligned_from_frame(h1_frame, setup["direction"], qt_cfg) if setup.get("has_setup") else False
+                        if cache_key is not None:
+                            setup_cache[cache_key] = (dict(setup), candle_iso, h1_ok)
+                        if not setup.get("has_setup"):
+                            continue
                     ai_dec = ai_map.get((sym, candle_iso))
                     if ai_dec is not None and not ai_dec.get("approved", False):
                         reject("ai_rejected")
                         continue
-                    h1_ok = _h1_aligned_from_frame(h1_frame, setup["direction"], qt_cfg)
                     candidates.append({
                         "symbol": sym,
                         "order_idx": order_idx,
