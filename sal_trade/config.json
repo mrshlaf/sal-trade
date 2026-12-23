@@ -179,8 +179,8 @@
     "USDJPYc"
   ],
   "telegram": {
-    "chat_id": "REDACTED_TELEGRAM_CHAT_ID",
-    "owner_id": "REDACTED_TELEGRAM_CHAT_ID",
+    "chat_id": "",
+    "owner_id": "",
     "rate_usd_to_idr": 165.0
   },
   "mt5": {
