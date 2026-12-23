@@ -8,6 +8,16 @@ Bot MetaTrader 5 untuk akun Cent (USC). Profil produksi aktif menjalankan **Quan
 
 ---
 
+[Studi kasus Sal-Trade dan galeri](https://www.marshaal.cv/works/sal-trade)
+
+![Dashboard Sal-Trade dengan data demo](https://www.marshaal.cv/img/sal-trade-dashboard.webp)
+
+Screenshot memakai data demo.
+
+- [Uji offline](tests/README.md) dan [tes dashboard](dashboard/README.md).
+- [Runbook systemd](deploy/README.md) untuk operasi VPS, pemeriksaan rilis, dan rollback.
+- Token dan data routing Telegram disimpan pada konfigurasi privat host.
+
 ## Struktur Proyek (Clean Software Engineering)
 
 | Path | Peran | Dokumentasi Wajib Baca |
